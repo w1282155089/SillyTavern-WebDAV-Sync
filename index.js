@@ -176,6 +176,10 @@ function stripJsonlExt(name) {
     return String(name || '').replace(/\.jsonl$/i, '');
 }
 
+function stripJsonExt(name) {
+    return String(name || '').replace(/\.json$/i, '');
+}
+
 function stripPngExt(name) {
     return String(name || '').replace(/\.png$/i, '');
 }
@@ -1116,10 +1120,10 @@ function parseRemotePath(relPath) {
             // kobold 与 koboldhorde 共用 KoboldAI Settings，拉回来时按 kobold 存，
             // 磁盘上本来就是同一个文件，不影响
             const apiId = Object.keys(PRESET_DIRS).find((k) => PRESET_DIRS[k] === head) || head;
-            return { kind: 'preset', apiId, name: stripJsonlExt(rest[0]) };
+            return { kind: 'preset', apiId, name: stripJsonExt(rest[0]) };
         }
         if (head === 'worlds' && rest.length === 1) {
-            return { kind: 'lorebook', name: stripJsonlExt(rest[0]) };
+            return { kind: 'lorebook', name: stripJsonExt(rest[0]) };
         }
         if (head === 'backgrounds' && rest.length === 1) {
             return { kind: 'background', filename: rest[0] };
@@ -1146,10 +1150,10 @@ function parseRemotePath(relPath) {
         return { kind: 'setting' };
     }
     if (head === 'presets' && parts.length === 3) {
-        return { kind: 'preset', apiId: parts[1], name: stripJsonlExt(parts[2]) };
+        return { kind: 'preset', apiId: parts[1], name: stripJsonExt(parts[2]) };
     }
     if (head === 'lorebooks' && parts.length === 2) {
-        return { kind: 'lorebook', name: stripJsonlExt(parts[1]) };
+        return { kind: 'lorebook', name: stripJsonExt(parts[1]) };
     }
     if (head === 'backgrounds' && parts.length === 2) {
         return { kind: 'background', filename: parts[1] };
