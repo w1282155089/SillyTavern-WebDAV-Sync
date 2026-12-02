@@ -253,19 +253,39 @@ function parsePropfindXml(xmlText, config) {
     return out;
 }
 
-/** PROPFIND 一个目录（Depth 1），返回直接子项（不含自身）。 */
+/** PROPFIND 一个目录（Depth 1），返回直接子项（不含自身）。5xx 或网络错误重试一次再报。 */
 async function propfindDir(config, relPath) {
-    const response = await davFetch(config, relPath, { method: 'PROPFIND', depth: 1, headers: { 'Content-Type': 'application/xml; charset=utf-8' }, body: '<?xml version="1.0" encoding="utf-8"?><propfind xmlns="DAV:"><prop><resourcetype/><getlastmodified/><getcontentlength/><getetag/></prop></propfind>' });
-    const entries = parsePropfindXml(await response.text(), config);
-    const self = relPath.replace(/^\/+|\/+$/g, '');
-    return entries.filter((e) => e.href !== self);
+    let lastErr = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+            const response = await davFetch(config, relPath, { method: 'PROPFIND', depth: 1, headers: { 'Content-Type': 'application/xml; charset=utf-8' }, body: '<?xml version="1.0" encoding="utf-8"?><propfind xmlns="DAV:"><prop><resourcetype/><getlastmodified/><getcontentlength/><getetag/></prop></propfind>' });
+            const entries = parsePropfindXml(await response.text(), config);
+            const self = relPath.replace(/^\/+|\/+$/g, '');
+            return entries.filter((e) => e.href !== self);
+        } catch (err) {
+            lastErr = err;
+            if (err.status && err.status < 500) {
+                throw err; // 4xx（不存在、没权限）重试也没用，直接报
+            }
+        }
+    }
+    throw lastErr;
 }
 
-/** 递归列出 basePath 下所有文件：{relPath -> {lastModified, size, etag}}。 */
+/** 递归列出 basePath 下所有文件：{files: {relPath -> {lastModified, size, etag}}, warnings: []}。
+ *  某个子目录的 PROPFIND 失败（比如 InfiniCLOUD 对 avatars 回 500）只记一条警告、跳过该目录，
+ *  不让整个同步死掉；push 模式下该目录的文件会被当作“云端没有”重新上传，自愈。 */
 async function listRemoteRecursive(config, basePath) {
     const files = {};
+    const warnings = [];
     const walk = async (dir) => {
-        const entries = await propfindDir(config, dir);
+        let entries;
+        try {
+            entries = await propfindDir(config, dir);
+        } catch (err) {
+            warnings.push(`${dir}：远程清单读取失败：${err?.message || err}`);
+            return;
+        }
         for (const entry of entries) {
             const rel = entry.href.startsWith(basePath) ? entry.href.slice(basePath.length).replace(/^\/+/, '') : entry.href;
             if (entry.isCollection) {
@@ -276,7 +296,7 @@ async function listRemoteRecursive(config, basePath) {
         }
     };
     await walk(basePath);
-    return files;
+    return { files, warnings };
 }
 
 /** 逐级 MKCOL 建目录；405（已存在）当成功；建过的目录本页内不再重复建。 */
@@ -921,39 +941,64 @@ function remoteChangedSinceManifest(remoteEntry, manifestEntry) {
 }
 
 // ---- 同步进度提示框 ----
-// 同步进行时弹一个常驻 toastr，里面带进度条：准备清单时总数还不知道，
-// 条块来回走（不确定样式）；清单出来后按已处理/总数走确定进度。
-let syncProgressToast = null;
+// 注意：酒馆的 toastr 默认会转义 HTML（slash-commands.js 注释：toastr is set up by
+// default to escape HTML），往 toastr 里塞 <div> 只会原样显示成代码——
+// v1.0.2–v1.0.4 的进度条就是这么“消失”的。所以进度条不用 toastr，
+// 直接在页面底部挂一个 fixed 悬浮条（全内联样式，不依赖 style.css 是否加载到）。
+let syncProgressEl = null;
 
 function showSyncProgressToast(text) {
-    if (syncProgressToast) {
-        toastr.clear(syncProgressToast);
-    }
-    syncProgressToast = toastr.info(
-        `<div class="webdav-sync-progress indeterminate"><div class="webdav-sync-progress-bar"></div></div><div class="webdav-sync-progress-text">${text}</div>`,
-        'WebDAV 同步',
-        { timeOut: 0, extendedTimeOut: 0 },
-    );
+    hideSyncProgressToast();
+    const el = document.createElement('div');
+    el.id = 'webdav-sync-progress-overlay';
+    el.style.cssText = 'position:fixed;left:12px;right:12px;bottom:12px;z-index:99999;background:rgba(20,20,20,0.92);color:#fff;border:1px solid #555;border-radius:8px;padding:10px 12px;font-size:14px;box-shadow:0 2px 12px rgba(0,0,0,0.5);';
+    const barWrap = document.createElement('div');
+    barWrap.className = 'webdav-sync-progress indeterminate';
+    barWrap.style.cssText = 'height:8px;background:rgba(255,255,255,0.2);border-radius:4px;overflow:hidden;';
+    const bar = document.createElement('div');
+    bar.className = 'webdav-sync-progress-bar';
+    bar.style.cssText = 'height:100%;width:30%;background:#4caf50;border-radius:4px;';
+    barWrap.appendChild(bar);
+    const label = document.createElement('div');
+    label.className = 'webdav-sync-progress-text';
+    label.style.cssText = 'margin-top:6px;';
+    label.textContent = text;
+    el.appendChild(barWrap);
+    el.appendChild(label);
+    document.body.appendChild(el);
+    syncProgressEl = el;
 }
 
 function updateSyncProgress(done, total, text) {
-    if (!syncProgressToast) {
+    if (!syncProgressEl) {
         return;
     }
-    const toast = $(syncProgressToast);
     if (total > 0) {
-        toast.find('.webdav-sync-progress').removeClass('indeterminate');
-        toast.find('.webdav-sync-progress-bar').css('width', `${Math.round((done / total) * 100)}%`);
+        const wrap = syncProgressEl.querySelector('.webdav-sync-progress');
+        const bar = syncProgressEl.querySelector('.webdav-sync-progress-bar');
+        if (wrap) {
+            wrap.classList.remove('indeterminate');
+        }
+        if (bar) {
+            bar.style.width = `${Math.round((done / total) * 100)}%`;
+        }
     }
     if (text !== undefined) {
-        toast.find('.webdav-sync-progress-text').text(text);
+        const label = syncProgressEl.querySelector('.webdav-sync-progress-text');
+        if (label) {
+            label.textContent = text;
+        }
     }
 }
 
 function hideSyncProgressToast() {
-    if (syncProgressToast) {
-        toastr.clear(syncProgressToast);
-        syncProgressToast = null;
+    if (syncProgressEl) {
+        syncProgressEl.remove();
+        syncProgressEl = null;
+    }
+    const stale = document.getElementById('webdav-sync-progress-overlay');
+    if (stale) {
+        stale.remove();
     }
 }
 
@@ -982,6 +1027,7 @@ async function runSync(mode) {
     showSyncProgressToast(`正在准备清单（${modeName}）…`);
     const counts = { uploaded: 0, downloaded: 0, skipped: 0, conflicts: 0, failed: 0, remoteUpdated: 0 };
     const errors = [];
+    const warnings = [];
     try {
         const config = getDavConfig();
         const base = getRemoteDir();
@@ -995,7 +1041,10 @@ async function runSync(mode) {
             errors.push(...failedDetails);
         }
         const localByPath = new Map(items.map((i) => [i.remotePath, i]));
-        const remoteFiles = await listRemoteRecursive(config, base);
+        const { files: remoteFiles, warnings: remoteWarnings } = await listRemoteRecursive(config, base);
+        if (remoteWarnings.length) {
+            warnings.push(...remoteWarnings);
+        }
         const manifest = settings.manifest;
 
         if (mode === 'push') {
@@ -1077,6 +1126,7 @@ async function runSync(mode) {
         if (counts.remoteUpdated) parts.push(`云端有更新 ${counts.remoteUpdated} 个（上传模式未下载）`);
         if (counts.failed) parts.push(`失败 ${counts.failed} 个`);
         if (errors.length) parts.push('失败详情：' + errors.slice(0, 5).join('；'));
+        if (warnings.length) parts.push('注意：' + warnings.slice(0, 5).join('；'));
         const summary = `上次同步：${new Date(settings.lastSyncAt).toLocaleString()}（${modeName}）\n${parts.join('，')}。`;
         setStatus(summary);
         saveSettingsDebounced();
@@ -1241,7 +1291,7 @@ function bindSettings() {
         saveSettingsDebounced();
     });
     $('#webdav_password').on('input', function () {
-        settings.password = String($(this).val() || '');
+        settings.password = String($(this).val() || '').trim();
         saveSettingsDebounced();
     });
     $('#webdav_remote_dir').on('input', function () {
