@@ -1,5 +1,6 @@
 // WebDAV 同步 — 独立扩展（third-party/webdav-sync）
-// 把酒馆数据双向同步到 WebDAV 网盘（坚果云 / Nextcloud / OpenList 等）。
+// 把酒馆数据双向同步到 WebDAV 网盘（坚果云 / Nextcloud / OpenList 等）或 GitHub 仓库。
+// 备份渠道在设置里选：WebDAV 或 GitHub，两种渠道都是逐文件同步、三模式共用同一套逻辑。
 // 默认逐文件同步，三种模式：
 //   push  本地上传覆盖云端（备份）：只往网盘传，不动本地
 //   pull  云端覆盖本地（恢复）：从网盘下载，同名文件直接覆盖本地
@@ -35,6 +36,7 @@ function getExtensionPath() {
 }
 
 const DEFAULT_REMOTE_DIR = 'SillyTavern-WebDAV-Sync';
+const DEFAULT_GITHUB_DIR = 'SillyTavern-Backup';
 const PRESET_API_IDS = ['kobold', 'koboldhorde', 'novel', 'textgenerationwebui', 'openai', 'instruct', 'context', 'sysprompt', 'reasoning'];
 const CONCURRENCY = 4; // 同时传几个文件
 const SYNC_MODES = {
@@ -49,6 +51,12 @@ const defaultSettings = {
     password: '',
     remoteDir: '', // 留空 = DEFAULT_REMOTE_DIR
     mode: 'push',
+    channel: 'webdav', // 备份渠道：webdav 或 github
+    githubRepo: 'w1282155089/sillytavern-backup', // 形如 owner/repo
+    githubBranch: 'main',
+    githubToken: '', // 个人访问令牌（PAT），只存本地设置里
+    githubDir: '', // 留空 = DEFAULT_GITHUB_DIR
+    githubManifest: {}, // GitHub 渠道的上次同步记录，与 WebDAV 的 manifest 分开记
     scope: {
         chats: true,
         characters: true,
@@ -92,12 +100,24 @@ function getSettings() {
     if (!settings.manifest || typeof settings.manifest !== 'object') {
         settings.manifest = {};
     }
+    if (!settings.githubManifest || typeof settings.githubManifest !== 'object') {
+        settings.githubManifest = {};
+    }
     return settings;
 }
 
 function getRemoteDir() {
     const dir = String(getSettings().remoteDir || '').trim().replace(/^\/+|\/+$/g, '');
     return dir || DEFAULT_REMOTE_DIR;
+}
+
+function getChannel() {
+    return getSettings().channel === 'github' ? 'github' : 'webdav';
+}
+
+function getGithubDir() {
+    const dir = String(getSettings().githubDir || '').trim().replace(/^\/+|\/+$/g, '');
+    return dir || DEFAULT_GITHUB_DIR;
 }
 
 /** 简单内容 hash（cyrb53），只用于判断文件变没变，不是安全用途。 */
@@ -357,8 +377,11 @@ async function ensureRemoteDir(config, relPath) {
     }
 }
 
-/** 测试连接：PROPFIND 根目录，404 就试着建出来。 */
+/** 测试连接：按当前渠道测。WebDAV 是 PROPFIND 根目录，404 就试着建出来；GitHub 是读仓库与分支。 */
 async function testConnection() {
+    if (getChannel() === 'github') {
+        return testGithubConnection();
+    }
     const config = getDavConfig();
     const base = getRemoteDir();
     try {
@@ -371,6 +394,192 @@ async function testConnection() {
         }
         throw err;
     }
+}
+
+// ---- GitHub 渠道 ----
+// 逐文件同步到 GitHub 仓库：不用 Contents API 逐个文件提交（几百个文件就是几百个 commit），
+// 改走 Git Data API，一次同步只打一个 commit：
+//   1. GET 递归 tree，拿到仓库现状（只传变了的文件）；
+//   2. 变了的文件逐个 POST /git/blobs（可并发）；
+//   3. POST /git/trees（以旧 tree 为底，只换变了的文件）、POST /git/commits、PATCH ref。
+// 空仓库（还没有任何 commit）时 ref 不存在，首次同步直接建 ref。
+// 认证用 PAT（classic 勾 repo，或 fine-grained 给该仓库 Contents 读写），只存扩展设置里。
+
+function getGithubConfig() {
+    const settings = getSettings();
+    const repo = String(settings.githubRepo || '').trim().replace(/^\/+|\/+$/g, '');
+    if (!repo || !/^[^/\s]+\/[^/\s]+$/.test(repo)) {
+        throw new Error('先在扩展设置里填 GitHub 仓库，格式是 owner/repo，例如 w1282155089/sillytavern-backup。');
+    }
+    if (!settings.githubToken) {
+        throw new Error('先在扩展设置里填 GitHub 个人访问令牌（PAT）。');
+    }
+    const [owner, name] = repo.split('/');
+    return { owner, repo: name, branch: String(settings.githubBranch || '').trim() || 'main', token: settings.githubToken };
+}
+
+async function githubFetch(config, path, { method = 'GET', body, timeoutMs } = {}) {
+    if (timeoutMs === undefined) {
+        // blob 上传/下载可能传大文件（背景图），不限时；其余 30 秒超时
+        timeoutMs = path.includes('/git/blobs') ? 0 : 30000;
+    }
+    const signal = timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined;
+    let response;
+    try {
+        response = await fetch(`https://api.github.com${path}`, {
+            method,
+            headers: {
+                'Authorization': `Bearer ${config.token}`,
+                'Accept': 'application/vnd.github+json',
+                'X-GitHub-Api-Version': '2022-11-28',
+            },
+            body: body === undefined ? undefined : JSON.stringify(body),
+            signal,
+        });
+    } catch (err) {
+        if (err?.name === 'TimeoutError') {
+            throw new Error(`GitHub 请求超时（${Math.round(timeoutMs / 1000)} 秒无响应）。先检查网络，稍后再试。`);
+        }
+        throw new Error(`连不上 GitHub API（${err?.message || '网络错误'}）。先检查网络，稍后再试。`);
+    }
+    if (!response.ok) {
+        const text = await response.text().catch(() => '');
+        let detail = '';
+        try { detail = JSON.parse(text).message || ''; } catch { /* 非 JSON */ }
+        if (response.status === 401) {
+            const err = new Error('GitHub 令牌无效或已过期：请检查扩展设置里的 PAT（classic 令牌要勾 repo 权限）。');
+            err.status = 401;
+            throw err;
+        }
+        if (response.status === 403 && /rate limit/i.test(detail)) {
+            const err = new Error('GitHub API 限流了：每小时 5000 次调用已用完，等一小时再同步。');
+            err.status = 403;
+            throw err;
+        }
+        if (response.status === 404) {
+            const err = new Error(`GitHub 找不到 ${path}：请检查仓库名和分支名对不对，仓库是不是还没建。`);
+            err.status = 404;
+            throw err;
+        }
+        const err = new Error(`GitHub API ${method} ${path} 失败：${response.status} ${detail || text.slice(0, 200) || response.statusText}`);
+        err.status = response.status;
+        throw err;
+    }
+    return response.json();
+}
+
+/** 取分支现状：{refSha, treeSha}；空仓库（无 commit）返回 {refSha: null, treeSha: null}。 */
+async function githubGetBase(config) {
+    let ref;
+    try {
+        ref = await githubFetch(config, `/repos/${config.owner}/${config.repo}/git/ref/heads/${encodeURIComponent(config.branch)}`);
+    } catch (err) {
+        if (err.status === 404) {
+            // 分支不存在：先确认仓库本身在不在
+            await githubFetch(config, `/repos/${config.owner}/${config.repo}`);
+            return { refSha: null, treeSha: null }; // 空仓库，首次 push 会建分支
+        }
+        throw err;
+    }
+    const commit = await githubFetch(config, `/repos/${config.owner}/${config.repo}/git/commits/${ref.object.sha}`);
+    return { refSha: ref.object.sha, treeSha: commit.tree.sha };
+}
+
+/** 列出仓库里 base 目录下的全部文件：{files: {relPath -> {sha, size}}, warnings: []}。 */
+async function githubListFiles(config, treeSha, base) {
+    if (!treeSha) {
+        return { files: {}, warnings: [] };
+    }
+    const data = await githubFetch(config, `/repos/${config.owner}/${config.repo}/git/trees/${treeSha}?recursive=1`);
+    const files = {};
+    const prefix = `${base}/`;
+    for (const entry of data.tree || []) {
+        if (entry.type !== 'blob' || !entry.path.startsWith(prefix)) {
+            continue;
+        }
+        files[entry.path.slice(prefix.length)] = { sha: entry.sha, size: entry.size || 0 };
+    }
+    return { files, warnings: [] };
+}
+
+/** GitHub 渠道的变化判断：拿 blob 的 sha 比对（tree 里没有时间戳）。 */
+function githubRemoteChanged(remoteEntry, manifestEntry) {
+    if (!manifestEntry) {
+        return true;
+    }
+    if (!remoteEntry) {
+        return false;
+    }
+    return manifestEntry.sha !== remoteEntry.sha;
+}
+
+/** Blob 转 base64（FileReader 是异步的）。 */
+function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+            const result = String(reader.result || '');
+            resolve(result.includes(',') ? result.split(',')[1] : result);
+        };
+        reader.onerror = () => reject(new Error('文件转 base64 失败。'));
+        reader.readAsDataURL(blob);
+    });
+}
+
+/** base64 转 Blob（下载恢复时用）。 */
+function base64ToBlob(b64, type) {
+    const binary = atob(b64.replace(/\s/g, ''));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: type || 'application/octet-stream' });
+}
+
+async function githubUploadBlob(config, blob) {
+    const content = await blobToBase64(blob);
+    const data = await githubFetch(config, `/repos/${config.owner}/${config.repo}/git/blobs`, {
+        method: 'POST',
+        body: { content, encoding: 'base64' },
+    });
+    return data.sha;
+}
+
+/** 把一批已上传的 blob 一次性打成一个 commit 并推到分支上。 */
+async function githubCommitFiles(config, base, ghBase, uploads, modeName) {
+    const treeEntries = uploads.map((u) => ({ path: `${base}/${u.remotePath}`, mode: '100644', type: 'blob', sha: u.sha }));
+    const treeBody = ghBase.treeSha ? { base_tree: ghBase.treeSha, tree: treeEntries } : { tree: treeEntries };
+    const tree = await githubFetch(config, `/repos/${config.owner}/${config.repo}/git/trees`, { method: 'POST', body: treeBody });
+    const commitBody = ghBase.refSha
+        ? { message: `SillyTavern 备份同步（${modeName}）：上传 ${uploads.length} 个文件`, tree: tree.sha, parents: [ghBase.refSha] }
+        : { message: `SillyTavern 备份同步（${modeName}）：上传 ${uploads.length} 个文件`, tree: tree.sha, parents: [] };
+    const commit = await githubFetch(config, `/repos/${config.owner}/${config.repo}/git/commits`, { method: 'POST', body: commitBody });
+    if (ghBase.refSha) {
+        await githubFetch(config, `/repos/${config.owner}/${config.repo}/git/refs/heads/${encodeURIComponent(config.branch)}`, { method: 'PATCH', body: { sha: commit.sha, force: false } });
+    } else {
+        await githubFetch(config, `/repos/${config.owner}/${config.repo}/git/refs`, { method: 'POST', body: { ref: `refs/heads/${config.branch}`, sha: commit.sha } });
+    }
+    return commit.sha;
+}
+
+async function githubDownloadBlob(config, sha) {
+    const data = await githubFetch(config, `/repos/${config.owner}/${config.repo}/git/blobs/${sha}`);
+    if (data.encoding !== 'base64') {
+        throw new Error(`GitHub 文件 ${sha} 不是 base64 编码，下不下来。`);
+    }
+    return base64ToBlob(data.content || '', 'application/octet-stream');
+}
+
+/** 测试 GitHub 连接：仓库在、分支能读到就通。 */
+async function testGithubConnection() {
+    const config = getGithubConfig();
+    const base = getGithubDir();
+    const ghBase = await githubGetBase(config);
+    if (!ghBase.refSha) {
+        return `连接成功，仓库 ${config.owner}/${config.repo} 是空的，首次同步会自动建分支 ${config.branch}、把文件传到 ${base}/ 目录下。`;
+    }
+    const { files } = await githubListFiles(config, ghBase.treeSha, base);
+    return `连接成功，仓库 ${config.owner}/${config.repo} 分支 ${config.branch}，${base}/ 目录下已有 ${Object.keys(files).length} 个文件。`;
 }
 
 // ---- 酒馆接口 ----
@@ -466,12 +675,13 @@ function downloadBlob(blob, filename) {
     setTimeout(() => URL.revokeObjectURL(url), 60 * 1000);
 }
 
-/** 同步 settings.json 时，去掉本扩展自己的密码再上传；恢复时用本地的补回去。 */
-function stripWebdavPassword(settingsText) {
+/** 同步 settings.json 时，去掉本扩展自己的密码与 GitHub 令牌再上传；恢复时用本地的补回去。 */
+function stripSyncSecrets(settingsText) {
     try {
         const obj = JSON.parse(settingsText);
         if (obj?.extension_settings?.[MODULE_NAME]) {
             obj.extension_settings[MODULE_NAME].password = '';
+            obj.extension_settings[MODULE_NAME].githubToken = '';
         }
         return JSON.stringify(obj);
     } catch {
@@ -479,7 +689,7 @@ function stripWebdavPassword(settingsText) {
     }
 }
 
-function restoreWebdavPassword(settingsText) {
+function restoreSyncSecrets(settingsText) {
     try {
         const obj = JSON.parse(settingsText);
         const local = getSettings();
@@ -487,6 +697,10 @@ function restoreWebdavPassword(settingsText) {
             obj.extension_settings[MODULE_NAME].password = local.password || '';
             obj.extension_settings[MODULE_NAME].username = local.username || obj.extension_settings[MODULE_NAME].username || '';
             obj.extension_settings[MODULE_NAME].serverUrl = local.serverUrl || obj.extension_settings[MODULE_NAME].serverUrl || '';
+            obj.extension_settings[MODULE_NAME].githubToken = local.githubToken || '';
+            obj.extension_settings[MODULE_NAME].githubRepo = local.githubRepo || obj.extension_settings[MODULE_NAME].githubRepo || '';
+            obj.extension_settings[MODULE_NAME].githubBranch = local.githubBranch || obj.extension_settings[MODULE_NAME].githubBranch || '';
+            obj.extension_settings[MODULE_NAME].githubDir = local.githubDir || obj.extension_settings[MODULE_NAME].githubDir || '';
         }
         return JSON.stringify(obj);
     } catch {
@@ -639,9 +853,9 @@ async function buildSettingsItem() {
         kind: 'setting',
         fingerprint: hashString(settingsText),
         meta: {},
-        getData: async () => jsonBlob(stripWebdavPassword(settingsText)),
+        getData: async () => jsonBlob(stripSyncSecrets(settingsText)),
         applyData: async (blob) => {
-            const text = restoreWebdavPassword(await blob.text());
+            const text = restoreSyncSecrets(await blob.text());
             await lukerJson('POST', '/api/settings/save', JSON.parse(text));
         },
     };
@@ -925,7 +1139,7 @@ async function applyRemoteFile(relPath, blob) {
         return;
     }
     if (parsed.kind === 'setting') {
-        const text = restoreWebdavPassword(await blob.text());
+        const text = restoreSyncSecrets(await blob.text());
         await lukerJson('POST', '/api/settings/save', JSON.parse(text));
         return;
     }
@@ -1061,9 +1275,13 @@ async function runSync(mode) {
     const errors = [];
     const warnings = [];
     try {
-        const config = getDavConfig();
-        const base = getRemoteDir();
-        await ensureRemoteDir(config, base);
+        const channel = getChannel();
+        const isGithub = channel === 'github';
+        const config = isGithub ? getGithubConfig() : getDavConfig();
+        const base = isGithub ? getGithubDir() : getRemoteDir();
+        if (!isGithub) {
+            await ensureRemoteDir(config, base);
+        }
         setStatus(`正在同步（${modeName}）…`);
         const { items, failedCount, failedDetails } = await buildLocalInventory();
         if (failedCount) {
@@ -1073,7 +1291,16 @@ async function runSync(mode) {
             errors.push(...failedDetails);
         }
         const localByPath = new Map(items.map((i) => [i.remotePath, i]));
-        const { files: remoteFiles, warnings: remoteWarnings, baseMissing } = await listRemoteRecursive(config, base);
+        let remoteFiles;
+        let remoteWarnings = [];
+        let baseMissing = false;
+        let ghBase = null;
+        if (isGithub) {
+            ghBase = await githubGetBase(config);
+            ({ files: remoteFiles, warnings: remoteWarnings } = await githubListFiles(config, ghBase.treeSha, base));
+        } else {
+            ({ files: remoteFiles, warnings: remoteWarnings, baseMissing } = await listRemoteRecursive(config, base));
+        }
         if (remoteWarnings.length) {
             warnings.push(...remoteWarnings);
         }
@@ -1082,14 +1309,15 @@ async function runSync(mode) {
             // 直接停掉，别往下传几百个文件再一个个 409
             throw new Error(`网盘上的目录 ${base} 不存在，自动建目录也没有成功。请检查 WebDAV 地址是否正确、账号是否有写入权限，或先在网盘网页里手动建好 ${base} 这个目录再同步。`);
         }
-        const manifest = settings.manifest;
+        const manifest = isGithub ? settings.githubManifest : settings.manifest;
 
         if (mode === 'push') {
+            const ghUploads = []; // GitHub 渠道：先攒 blob，最后一次性打一个 commit
             const tasks = items.map((item) => async () => {
                 const remoteEntry = remoteFiles[item.remotePath];
                 const manifestEntry = manifest[item.remotePath];
                 const localChanged = !manifestEntry || manifestEntry.fp !== item.fingerprint;
-                const remoteChanged = remoteChangedSinceManifest(remoteEntry, manifestEntry);
+                const remoteChanged = isGithub ? githubRemoteChanged(remoteEntry, manifestEntry) : remoteChangedSinceManifest(remoteEntry, manifestEntry);
                 if (remoteEntry && !localChanged && !remoteChanged) {
                     counts.skipped++;
                     return;
@@ -1104,23 +1332,43 @@ async function runSync(mode) {
                 }
                 try {
                     const data = await item.getData();
-                    const parent = item.remotePath.split('/').slice(0, -1).join('/');
-                    if (parent) {
-                        await ensureRemoteDir(config, `${base}/${parent}`);
+                    if (isGithub) {
+                        const sha = await githubUploadBlob(config, data);
+                        ghUploads.push({ remotePath: item.remotePath, sha, size: data.size ?? 0, fp: item.fingerprint });
+                    } else {
+                        const parent = item.remotePath.split('/').slice(0, -1).join('/');
+                        if (parent) {
+                            await ensureRemoteDir(config, `${base}/${parent}`);
+                        }
+                        const putResp = await davFetch(config, `${base}/${item.remotePath}`, { method: 'PUT', body: data });
+                        manifest[item.remotePath] = {
+                            fp: item.fingerprint,
+                            size: remoteFiles[item.remotePath]?.size ?? (data.size ?? 0),
+                            mtime: Date.parse(putResp.headers.get('last-modified') || '') || Date.now(),
+                        };
+                        counts.uploaded++;
                     }
-                    const putResp = await davFetch(config, `${base}/${item.remotePath}`, { method: 'PUT', body: data });
-                    manifest[item.remotePath] = {
-                        fp: item.fingerprint,
-                        size: remoteFiles[item.remotePath]?.size ?? (data.size ?? 0),
-                        mtime: Date.parse(putResp.headers.get('last-modified') || '') || Date.now(),
-                    };
-                    counts.uploaded++;
                 } catch (err) {
                     counts.failed++;
                     errors.push(`${item.remotePath}：${err?.message || err}`);
                 }
             });
             await runPool(trackProgress(tasks, items.length, `正在同步（${modeName}）`), CONCURRENCY);
+            if (isGithub && ghUploads.length) {
+                // GitHub 渠道：blob 都传完了，一次性打一个 commit 推上去；commit 成功才记 manifest
+                try {
+                    const commitSha = await githubCommitFiles(config, base, ghBase, ghUploads, modeName);
+                    const now = Date.now();
+                    for (const u of ghUploads) {
+                        manifest[u.remotePath] = { fp: u.fp, size: u.size, mtime: now, sha: u.sha };
+                    }
+                    counts.uploaded += ghUploads.length;
+                    console.log('[webdav-sync] GitHub 同步 commit', commitSha);
+                } catch (err) {
+                    counts.failed += ghUploads.length;
+                    errors.push(`GitHub 提交失败：${err?.message || err}（${ghUploads.length} 个文件的 blob 已上传但没提交，下次同步会重试）`);
+                }
+            }
         } else if (mode === 'pull' || mode === 'merge') {
             const remotePaths = Object.keys(remoteFiles).filter((p) => parseRemotePath(p) && !p.startsWith('backups/'));
             const tasks = remotePaths.map((relPath) => async () => {
@@ -1132,18 +1380,20 @@ async function runSync(mode) {
                         counts.skipped++;
                         return; // 合并模式：本地已有的不动
                     }
-                } else if (!remoteChangedSinceManifest(remoteEntry, manifestEntry) && localItem) {
+                } else if (localItem && !(isGithub ? githubRemoteChanged(remoteEntry, manifestEntry) : remoteChangedSinceManifest(remoteEntry, manifestEntry))) {
                     counts.skipped++;
                     return; // 覆盖模式：云端相对上次没变，跳过
                 }
                 try {
-                    const response = await davFetch(config, `${base}/${relPath}`, { method: 'GET' });
-                    const blob = await response.blob();
+                    const blob = isGithub
+                        ? await githubDownloadBlob(config, remoteEntry.sha)
+                        : await (await davFetch(config, `${base}/${relPath}`, { method: 'GET' })).blob();
                     await applyRemoteFile(relPath, blob);
                     manifest[relPath] = {
                         fp: localByPath.get(relPath)?.fingerprint || '',
                         size: remoteEntry.size,
-                        mtime: Date.parse(remoteEntry.lastModified || '') || Date.now(),
+                        mtime: isGithub ? Date.now() : (Date.parse(remoteEntry.lastModified || '') || Date.now()),
+                        ...(isGithub ? { sha: remoteEntry.sha } : {}),
                     };
                     counts.downloaded++;
                 } catch (err) {
@@ -1277,7 +1527,7 @@ function addMenuButton() {
         text.textContent = 'WebDAV 同步';
         button.appendChild(icon);
         button.appendChild(text);
-        button.title = '按设置里选的模式同步到 WebDAV 网盘';
+        button.title = '按设置里选的渠道和模式同步';
         button.addEventListener('click', () => runSync(getSettings().mode));
         container.appendChild(button);
     }
@@ -1299,10 +1549,21 @@ function addMenuButton() {
 
 function bindSettings() {
     const settings = getSettings();
+    function updateChannelVisibility() {
+        const ch = $('#webdav_channel').val();
+        $('#webdav_github_settings').toggle(ch === 'github');
+        $('#webdav_webdav_settings').toggle(ch === 'webdav');
+    }
     $('#webdav_server_url').val(settings.serverUrl);
     $('#webdav_username').val(settings.username);
     $('#webdav_password').val(settings.password);
     $('#webdav_remote_dir').val(settings.remoteDir);
+    $('#webdav_channel').val(settings.channel || 'webdav');
+    $('#webdav_github_repo').val(settings.githubRepo);
+    $('#webdav_github_branch').val(settings.githubBranch);
+    $('#webdav_github_token').val(settings.githubToken);
+    $('#webdav_github_dir').val(settings.githubDir);
+    updateChannelVisibility();
     $('#webdav_mode').val(settings.mode);
     $('#webdav_scope_chats').prop('checked', !!settings.scope.chats);
     $('#webdav_scope_characters').prop('checked', !!settings.scope.characters);
@@ -1333,6 +1594,27 @@ function bindSettings() {
     });
     $('#webdav_remote_dir').on('input', function () {
         settings.remoteDir = String($(this).val() || '').trim();
+        saveSettingsDebounced();
+    });
+    $('#webdav_channel').on('change', function () {
+        settings.channel = String($(this).val());
+        saveSettingsDebounced();
+        updateChannelVisibility();
+    });
+    $('#webdav_github_repo').on('input', function () {
+        settings.githubRepo = String($(this).val() || '').trim();
+        saveSettingsDebounced();
+    });
+    $('#webdav_github_branch').on('input', function () {
+        settings.githubBranch = String($(this).val() || '').trim();
+        saveSettingsDebounced();
+    });
+    $('#webdav_github_token').on('input', function () {
+        settings.githubToken = String($(this).val() || '');
+        saveSettingsDebounced();
+    });
+    $('#webdav_github_dir').on('input', function () {
+        settings.githubDir = String($(this).val() || '').trim();
         saveSettingsDebounced();
     });
     $('#webdav_mode').on('change', function () {
