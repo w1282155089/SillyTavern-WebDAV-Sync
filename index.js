@@ -1,0 +1,1212 @@
+// WebDAV 同步 — 独立扩展（third-party/webdav-sync）
+// 把酒馆数据双向同步到 WebDAV 网盘（坚果云 / Nextcloud / OpenList 等）。
+// 默认逐文件同步，三种模式：
+//   push  本地上传覆盖云端（备份）：只往网盘传，不动本地
+//   pull  云端覆盖本地（恢复）：从网盘下载，同名文件直接覆盖本地
+//   merge 拉取云端合并到本地：只把网盘上有、本地没有的补回来，本地已有的不动
+// 删除不同步，任何一边删了文件都不会删另一边的。
+// 另外有个整包备份：调酒馆自带的 POST /api/users/backup，服务端把全部数据
+// 打成 zip，扩展直接把 zip 传到网盘（默认不含 secrets.json）。
+// 账号密码只存在酒馆 extension_settings 里；同步 settings.json 时，本扩展
+// 自己的密码字段会先去掉再上传，恢复时用本地的补回去。
+import {
+    getRequestHeaders,
+    saveSettingsDebounced,
+} from '../../../../script.js';
+import {
+    extension_settings,
+    getContext,
+    renderExtensionTemplateAsync,
+} from '../../../extensions.js';
+import { getCurrentUserHandle } from '../../../user.js';
+
+const MODULE_NAME = 'webdav-sync'; // 设置存 extension_settings 用的键，与文件夹名无关
+
+/**
+ * 从当前模块 URL 推导扩展在 extensions/ 下的相对目录
+ * （如 third-party/SillyTavern-WebDAV-Sync），不写死文件夹名：
+ * 远程导入时文件夹名取自仓库地址，与本地的 webdav-sync 不同，
+ * 写死就会 404 导致 Error rendering template（2026-11-28 踩过两次）。
+ */
+function getExtensionPath() {
+    const parts = new URL(import.meta.url).pathname.split('/').filter(Boolean);
+    const idx = parts.indexOf('extensions');
+    return parts.slice(idx + 1, -1).join('/');
+}
+
+const DEFAULT_REMOTE_DIR = 'SillyTavern-WebDAV-Sync';
+const PRESET_API_IDS = ['kobold', 'koboldhorde', 'novel', 'textgenerationwebui', 'openai', 'instruct', 'context', 'sysprompt', 'reasoning'];
+const CONCURRENCY = 4; // 同时传几个文件
+const SYNC_MODES = {
+    push: '本地上传覆盖云端',
+    pull: '云端覆盖本地',
+    merge: '拉取云端合并到本地',
+};
+
+const defaultSettings = {
+    serverUrl: '',
+    username: '',
+    password: '',
+    remoteDir: '', // 留空 = DEFAULT_REMOTE_DIR
+    mode: 'push',
+    scope: {
+        chats: true,
+        characters: true,
+        presets: true,
+        settings: true,
+        lorebooks: true,
+        backgrounds: true,
+        avatars: true,
+        groups: true,
+    },
+    autoSync: false,
+    autoInterval: 360, // 分钟
+    includeSecretsZip: false,
+    manifest: {}, // remotePath -> {fp, size, mtime}：上次同步完的样子，用于判断哪边变了
+    lastSyncAt: '',
+    lastSummary: '',
+};
+
+let isSyncing = false;
+let isZipping = false;
+let autoSyncTimer = null;
+
+function getSettings() {
+    if (!extension_settings[MODULE_NAME]) {
+        extension_settings[MODULE_NAME] = {};
+    }
+    for (const [key, value] of Object.entries(defaultSettings)) {
+        if (extension_settings[MODULE_NAME][key] === undefined) {
+            extension_settings[MODULE_NAME][key] = value;
+        }
+    }
+    const settings = extension_settings[MODULE_NAME];
+    if (!settings.scope) {
+        settings.scope = { ...defaultSettings.scope };
+    }
+    for (const [key, value] of Object.entries(defaultSettings.scope)) {
+        if (settings.scope[key] === undefined) {
+            settings.scope[key] = value;
+        }
+    }
+    if (!settings.manifest || typeof settings.manifest !== 'object') {
+        settings.manifest = {};
+    }
+    return settings;
+}
+
+function getRemoteDir() {
+    const dir = String(getSettings().remoteDir || '').trim().replace(/^\/+|\/+$/g, '');
+    return dir || DEFAULT_REMOTE_DIR;
+}
+
+/** 简单内容 hash（cyrb53），只用于判断文件变没变，不是安全用途。 */
+function hashString(str) {
+    let h1 = 0xdeadbeef;
+    let h2 = 0x41c6ce57;
+    for (let i = 0; i < str.length; i++) {
+        const ch = str.charCodeAt(i);
+        h1 = Math.imul(h1 ^ ch, 2654435761);
+        h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return (h2 >>> 0).toString(16) + (h1 >>> 0).toString(16);
+}
+
+/** Unicode 安全的 base64（密码里可能有中文）。 */
+function base64Unicode(str) {
+    const bytes = new TextEncoder().encode(str);
+    let binary = '';
+    for (const b of bytes) {
+        binary += String.fromCharCode(b);
+    }
+    return btoa(binary);
+}
+
+/** 每段单独 encodeURIComponent 再拼（中文文件名、空格都要编码）。 */
+function encodePath(path) {
+    return String(path).split('/').filter((s) => s !== '').map(encodeURIComponent).join('/');
+}
+
+function stripJsonlExt(name) {
+    return String(name || '').replace(/\.jsonl$/i, '');
+}
+
+function stripPngExt(name) {
+    return String(name || '').replace(/\.png$/i, '');
+}
+
+function setStatus(text) {
+    const el = document.querySelector('#webdav_status');
+    if (el) {
+        el.textContent = text;
+    }
+    getSettings().lastSummary = text;
+    saveSettingsDebounced();
+}
+
+// ---- WebDAV 客户端 ----
+// 标准方法：MKCOL 建目录、PROPFIND 列清单、PUT 上传、GET 下载。
+// 只用 Basic 认证；地址、账号、密码都在扩展设置里填。
+
+function getDavConfig() {
+    const settings = getSettings();
+    const serverUrl = String(settings.serverUrl || '').trim().replace(/\/+$/, '');
+    if (!serverUrl) {
+        throw new Error('先在扩展设置里填 WebDAV 地址。');
+    }
+    if (!settings.username) {
+        throw new Error('先在扩展设置里填 WebDAV 用户名。');
+    }
+    if (!settings.password) {
+        throw new Error('先在扩展设置里填 WebDAV 密码。');
+    }
+    return { serverUrl, username: settings.username, password: settings.password };
+}
+
+function davHeaders(config, extra = {}) {
+    return {
+        'Authorization': 'Basic ' + base64Unicode(`${config.username}:${config.password}`),
+        ...extra,
+    };
+}
+
+/** 拼 WebDAV 地址：serverUrl + 相对路径（每段已编码）。 */
+function davUrl(config, relPath) {
+    const encoded = encodePath(relPath);
+    return encoded ? `${config.serverUrl}/${encoded}` : config.serverUrl;
+}
+
+async function davFetch(config, relPath, { method, body, headers = {}, depth } = {}) {
+    const allHeaders = davHeaders(config, headers);
+    if (depth !== undefined) {
+        allHeaders['Depth'] = String(depth);
+    }
+    let response;
+    try {
+        response = await fetch(davUrl(config, relPath), { method, body, headers: allHeaders });
+    } catch (err) {
+        // 浏览器直接拦了请求（最常见是跨域：WebDAV 服务器没回 CORS 头）
+        throw new Error(`连不上 WebDAV 服务器（${err?.message || '网络错误'}）。如果是跨域被拦，说明你的 WebDAV 服务器不允许浏览器跨域访问，需要在服务端开 CORS，或走中转服务。`);
+    }
+    if (!response.ok) {
+        const text = await response.text().catch(() => '');
+        const err = new Error(`WebDAV ${method} ${relPath || '/'} 失败：${response.status} ${text.slice(0, 200) || response.statusText}`);
+        err.status = response.status;
+        throw err;
+    }
+    return response;
+}
+
+/** 解析 PROPFIND 的 XML，返回 [{href, isCollection, lastModified, size, etag}]。 */
+function parsePropfindXml(xmlText, config) {
+    const doc = new DOMParser().parseFromString(xmlText, 'text/xml');
+    const responses = doc.getElementsByTagNameNS('DAV:', 'response');
+    const list = responses.length ? [...responses] : [...doc.getElementsByTagName('response')];
+    const out = [];
+    for (const resp of list) {
+        const textOf = (tag) => {
+            const els = resp.getElementsByTagNameNS('DAV:', tag);
+            const el = els.length ? els[0] : resp.getElementsByTagName(tag)[0];
+            return el ? el.textContent : '';
+        };
+        const rawHref = textOf('href');
+        let href = rawHref;
+        try {
+            href = decodeURIComponent(rawHref);
+        } catch { /* 保持原值 */ }
+        // href 是绝对路径（含 serverUrl 的 path 部分）：去掉前缀，只留相对路径
+        let rel = href;
+        try {
+            const url = new URL(href, config.serverUrl);
+            const base = new URL(config.serverUrl);
+            rel = url.pathname.startsWith(base.pathname) ? url.pathname.slice(base.pathname.length) : url.pathname;
+        } catch { /* 保持原值 */ }
+        rel = decodeURIComponent(rel).replace(/^\/+|\/+$/g, '');
+        const resourcetype = resp.getElementsByTagNameNS('DAV:', 'resourcetype')[0]
+            || resp.getElementsByTagName('resourcetype')[0];
+        const isCollection = !!resourcetype && resourcetype.getElementsByTagNameNS('DAV:', 'collection').length > 0
+            || !!resourcetype && resourcetype.getElementsByTagName('collection').length > 0;
+        out.push({
+            href: rel,
+            isCollection,
+            lastModified: textOf('getlastmodified'),
+            size: Number(textOf('getcontentlength') || 0),
+            etag: textOf('getetag'),
+        });
+    }
+    return out;
+}
+
+/** PROPFIND 一个目录（Depth 1），返回直接子项（不含自身）。 */
+async function propfindDir(config, relPath) {
+    const response = await davFetch(config, relPath, { method: 'PROPFIND', depth: 1, headers: { 'Content-Type': 'application/xml; charset=utf-8' }, body: '<?xml version="1.0" encoding="utf-8"?><propfind xmlns="DAV:"><prop><resourcetype/><getlastmodified/><getcontentlength/><getetag/></prop></propfind>' });
+    const entries = parsePropfindXml(await response.text(), config);
+    const self = relPath.replace(/^\/+|\/+$/g, '');
+    return entries.filter((e) => e.href !== self);
+}
+
+/** 递归列出 basePath 下所有文件：{relPath -> {lastModified, size, etag}}。 */
+async function listRemoteRecursive(config, basePath) {
+    const files = {};
+    const walk = async (dir) => {
+        const entries = await propfindDir(config, dir);
+        for (const entry of entries) {
+            const rel = entry.href.startsWith(basePath) ? entry.href.slice(basePath.length).replace(/^\/+/, '') : entry.href;
+            if (entry.isCollection) {
+                await walk(entry.href);
+            } else if (rel) {
+                files[rel] = { lastModified: entry.lastModified, size: entry.size, etag: entry.etag };
+            }
+        }
+    };
+    await walk(basePath);
+    return files;
+}
+
+/** 逐级 MKCOL 建目录；405（已存在）当成功；建过的目录本页内不再重复建。 */
+const ensuredDirs = new Set();
+async function ensureRemoteDir(config, relPath) {
+    const parts = String(relPath).split('/').filter(Boolean);
+    let current = '';
+    for (const part of parts) {
+        current = current ? `${current}/${part}` : part;
+        const key = `${config.serverUrl}/${current}`;
+        if (ensuredDirs.has(key)) {
+            continue;
+        }
+        try {
+            await davFetch(config, current, { method: 'MKCOL' });
+        } catch (err) {
+            if (err.status === 405) {
+                ensuredDirs.add(key);
+                continue; // 已存在
+            }
+            throw err;
+        }
+        ensuredDirs.add(key);
+    }
+}
+
+/** 测试连接：PROPFIND 根目录，404 就试着建出来。 */
+async function testConnection() {
+    const config = getDavConfig();
+    const base = getRemoteDir();
+    try {
+        await davFetch(config, base, { method: 'PROPFIND', depth: 0, headers: { 'Content-Type': 'application/xml; charset=utf-8' }, body: '<?xml version="1.0" encoding="utf-8"?><propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>' });
+        return `连接成功，目录 ${base} 已存在。`;
+    } catch (err) {
+        if (err.status === 404) {
+            await ensureRemoteDir(config, base);
+            return `连接成功，目录 ${base} 不存在，已新建。`;
+        }
+        throw err;
+    }
+}
+
+// ---- 酒馆接口 ----
+// 都走同源 fetch，登录态 cookie 自动带上；POST 必须带 X-CSRF-Token，
+// 用 script.js 导出的 getRequestHeaders()（token 是页面里现成的）。
+// 注意：聊天/预设/世界书/设置/群组都经服务端仓库访问，fs 与数据库模式都通，
+// 不要假设能直接读磁盘。
+
+async function lukerJson(method, path, body) {
+    const response = await fetch(path, {
+        method,
+        headers: getRequestHeaders(),
+        body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    if (!response.ok) {
+        const text = await response.text().catch(() => '');
+        throw new Error(`酒馆接口 ${method} ${path} 失败：${response.status} ${text.slice(0, 200) || response.statusText}`);
+    }
+    const text = await response.text();
+    try {
+        return JSON.parse(text);
+    } catch {
+        return text;
+    }
+}
+
+async function lukerText(method, path, body) {
+    const response = await fetch(path, {
+        method,
+        headers: getRequestHeaders(),
+        body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    if (!response.ok) {
+        const text = await response.text().catch(() => '');
+        throw new Error(`酒馆接口 ${method} ${path} 失败：${response.status} ${text.slice(0, 200) || response.statusText}`);
+    }
+    return response.text();
+}
+
+/** multipart 上传（角色/背景/头像导入）：不要自己设 Content-Type。 */
+async function lukerForm(path, formData) {
+    const response = await fetch(path, {
+        method: 'POST',
+        headers: getRequestHeaders({ omitContentType: true }),
+        body: formData,
+    });
+    if (!response.ok) {
+        const text = await response.text().catch(() => '');
+        throw new Error(`酒馆接口 POST ${path} 失败：${response.status} ${text.slice(0, 200) || response.statusText}`);
+    }
+    return response.text();
+}
+
+/** 并发上限跑一批任务，返回 [{ok, value} | {ok: false, error}]。 */
+async function runPool(tasks, limit) {
+    const results = new Array(tasks.length);
+    let next = 0;
+    const workers = new Array(Math.min(limit, tasks.length)).fill(null).map(async () => {
+        while (next < tasks.length) {
+            const i = next++;
+            try {
+                results[i] = { ok: true, value: await tasks[i]() };
+            } catch (err) {
+                results[i] = { ok: false, error: err };
+            }
+        }
+    });
+    await Promise.all(workers);
+    return results;
+}
+
+// ---- 本地清单 ----
+// 每一项：{remotePath, kind, fingerprint, getData(), applyData(blob)}
+// kind 决定下载恢复时走哪个写回接口；fingerprint 用于判断本地变没变。
+// 远程路径按分类镜像本地结构：
+//   characters/<头像>.png、chats/<角色>/<文件>.jsonl、groupChats/<群聊id>.jsonl、
+//   groups/<id>.json、settings/settings.json、presets/<apiId>/<名>.json、
+//   lorebooks/<名>.json、backgrounds/<文件>、avatars/<文件>
+
+function jsonBlob(obj) {
+    return new Blob([typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2)], { type: 'application/json' });
+}
+
+/** 同步 settings.json 时，去掉本扩展自己的密码再上传；恢复时用本地的补回去。 */
+function stripWebdavPassword(settingsText) {
+    try {
+        const obj = JSON.parse(settingsText);
+        if (obj?.extension_settings?.[MODULE_NAME]) {
+            obj.extension_settings[MODULE_NAME].password = '';
+        }
+        return JSON.stringify(obj);
+    } catch {
+        return settingsText;
+    }
+}
+
+function restoreWebdavPassword(settingsText) {
+    try {
+        const obj = JSON.parse(settingsText);
+        const local = getSettings();
+        if (obj?.extension_settings?.[MODULE_NAME]) {
+            obj.extension_settings[MODULE_NAME].password = local.password || '';
+            obj.extension_settings[MODULE_NAME].username = local.username || obj.extension_settings[MODULE_NAME].username || '';
+            obj.extension_settings[MODULE_NAME].serverUrl = local.serverUrl || obj.extension_settings[MODULE_NAME].serverUrl || '';
+        }
+        return JSON.stringify(obj);
+    } catch {
+        return settingsText;
+    }
+}
+
+async function buildCharacterItems() {
+    let cards;
+    try {
+        cards = await lukerJson('POST', '/api/characters/all', {});
+    } catch {
+        // 角色太多时 POST 版可能 500 overflow，改走 GET 资源版
+        cards = await lukerJson('GET', `/api/characters/all?account=${encodeURIComponent(getCurrentUserHandle())}`);
+    }
+    if (!Array.isArray(cards)) {
+        throw new Error('角色列表返回格式不对。');
+    }
+    return cards.filter((c) => c?.avatar).map((card) => {
+        const avatar = String(card.avatar);
+        const fingerprint = hashString(JSON.stringify(card));
+        return {
+            remotePath: `characters/${avatar}`,
+            kind: 'character',
+            fingerprint,
+            meta: { avatar },
+            getData: async () => {
+                const response = await fetch(`/characters/${encodeURIComponent(avatar)}`);
+                if (!response.ok) {
+                    throw new Error(`角色图 ${avatar} 下载失败：${response.status}`);
+                }
+                return response.blob();
+            },
+            applyData: async (blob) => {
+                const form = new FormData();
+                form.append('file', blob, avatar);
+                form.append('file_type', 'png');
+                form.append('preserved_name', stripPngExt(avatar));
+                await lukerForm('/api/characters/import', form);
+            },
+        };
+    });
+}
+
+async function buildChatItems(characters) {
+    const items = [];
+    const tasks = characters.map((card) => async () => {
+        const avatar = String(card.avatar);
+        const charDir = stripPngExt(avatar);
+        const list = await lukerJson('POST', '/api/characters/chats', { avatar_url: avatar, metadata: true });
+        if (!Array.isArray(list)) {
+            return;
+        }
+        for (const entry of list) {
+            const fileName = String(entry.file_name || '');
+            if (!fileName) {
+                continue;
+            }
+            const fingerprint = `${entry.sort_time || ''}|${entry.chat_items || ''}|${entry.file_size || ''}`;
+            items.push({
+                remotePath: `chats/${charDir}/${fileName}`,
+                kind: 'chat',
+                fingerprint,
+                meta: { avatar, fileName },
+                getData: async () => {
+                    const text = await lukerText('POST', '/api/chats/export', { file: fileName, avatar_url: avatar, is_group: false, format: 'jsonl', exportfilename: fileName });
+                    return new Blob([text], { type: 'application/x-ndjson' });
+                },
+                applyData: async (blob) => {
+                    const text = await blob.text();
+                    const lines = text.split('\n').filter((l) => l.trim());
+                    if (!lines.length) {
+                        throw new Error(`聊天 ${fileName} 内容为空。`);
+                    }
+                    const chat = lines.map((l) => JSON.parse(l));
+                    await lukerJson('POST', '/api/chats/save', { avatar_url: avatar, file_name: stripJsonlExt(fileName), chat, force: true });
+                },
+            });
+        }
+    });
+    await runPool(tasks, CONCURRENCY);
+    return items;
+}
+
+async function buildGroupItems() {
+    const items = [];
+    const groups = await lukerJson('POST', '/api/groups/all', {});
+    if (!Array.isArray(groups)) {
+        return items;
+    }
+    for (const group of groups) {
+        const id = String(group.id || '');
+        if (!id) {
+            continue;
+        }
+        items.push({
+            remotePath: `groups/${id}.json`,
+            kind: 'group',
+            fingerprint: hashString(JSON.stringify(group)),
+            meta: { id },
+            getData: async () => jsonBlob(group),
+            applyData: async (blob) => {
+                const obj = JSON.parse(await blob.text());
+                await lukerJson('POST', '/api/groups/edit', obj);
+            },
+        });
+        const chatIds = Array.isArray(group.chats) ? group.chats : [];
+        for (const chatId of chatIds) {
+            const cid = String(chatId || '');
+            if (!cid) {
+                continue;
+            }
+            let info = null;
+            try {
+                info = await lukerJson('POST', '/api/chats/group/info', { id: cid });
+            } catch { /* 没有元数据就用空指纹，首次必传 */ }
+            const fingerprint = info ? `${info.sort_time || ''}|${info.chat_items || ''}|${info.file_size || ''}` : '';
+            items.push({
+                remotePath: `groupChats/${cid}.jsonl`,
+                kind: 'groupChat',
+                fingerprint,
+                meta: { id: cid },
+                getData: async () => {
+                    const text = await lukerText('POST', '/api/chats/export', { file: cid, is_group: true, format: 'jsonl', exportfilename: `${cid}.jsonl` });
+                    return new Blob([text], { type: 'application/x-ndjson' });
+                },
+                applyData: async (blob) => {
+                    const text = await blob.text();
+                    const lines = text.split('\n').filter((l) => l.trim());
+                    if (!lines.length) {
+                        throw new Error(`群聊 ${cid} 内容为空。`);
+                    }
+                    const chat = lines.map((l) => JSON.parse(l));
+                    await lukerJson('POST', '/api/chats/group/save', { id: cid, chat, force: true });
+                },
+            });
+        }
+    }
+    return items;
+}
+
+async function buildSettingsItem() {
+    const resp = await lukerJson('POST', '/api/settings/get', {});
+    const settingsText = String(resp?.settings || '');
+    if (!settingsText) {
+        throw new Error('设置读取为空。');
+    }
+    return {
+        remotePath: 'settings/settings.json',
+        kind: 'setting',
+        fingerprint: hashString(settingsText),
+        meta: {},
+        getData: async () => jsonBlob(stripWebdavPassword(settingsText)),
+        applyData: async (blob) => {
+            const text = restoreWebdavPassword(await blob.text());
+            await lukerJson('POST', '/api/settings/save', JSON.parse(text));
+        },
+    };
+}
+
+async function buildPresetItems() {
+    const items = [];
+    for (const apiId of PRESET_API_IDS) {
+        let list;
+        try {
+            list = await lukerJson('GET', `/api/presets/list?apiId=${encodeURIComponent(apiId)}`);
+        } catch {
+            continue;
+        }
+        const names = Array.isArray(list?.names) ? list.names : [];
+        for (const name of names) {
+            const preset = await lukerJson('GET', `/api/presets/get?apiId=${encodeURIComponent(apiId)}&name=${encodeURIComponent(name)}`);
+            items.push({
+                remotePath: `presets/${apiId}/${name}.json`,
+                kind: 'preset',
+                fingerprint: hashString(JSON.stringify(preset)),
+                meta: { apiId, name },
+                getData: async () => jsonBlob(preset),
+                applyData: async (blob) => {
+                    await lukerJson('POST', '/api/presets/save', { apiId, name, preset: JSON.parse(await blob.text()) });
+                },
+            });
+        }
+    }
+    return items;
+}
+
+async function buildLorebookItems() {
+    const list = await lukerJson('GET', '/api/worldinfo/list');
+    const names = Array.isArray(list?.names) ? list.names : [];
+    if (!names.length) {
+        return [];
+    }
+    const batch = await lukerJson('POST', '/api/worldinfo/get-batch', { names });
+    const data = batch?.data || {};
+    return names.map((name) => {
+        const doc = data[name] || { entries: {} };
+        return {
+            remotePath: `lorebooks/${name}.json`,
+            kind: 'lorebook',
+            fingerprint: hashString(JSON.stringify(doc)),
+            meta: { name },
+            getData: async () => jsonBlob(doc),
+            applyData: async (blob) => {
+                await lukerJson('POST', '/api/worldinfo/edit', { name, data: JSON.parse(await blob.text()) });
+            },
+        };
+    });
+}
+
+async function buildBackgroundItems() {
+    const resp = await lukerJson('POST', '/api/backgrounds/all', {});
+    const images = Array.isArray(resp?.images) ? resp.images : [];
+    return images.map((img) => {
+        const filename = String(img.filename || '');
+        return {
+            remotePath: `backgrounds/${filename}`,
+            kind: 'background',
+            fingerprint: '', // 二进制文件：指纹在清单构建后用 HEAD 补
+            meta: { filename },
+            getData: async () => {
+                const response = await fetch(`/backgrounds/${encodeURIComponent(filename)}`);
+                if (!response.ok) {
+                    throw new Error(`背景图 ${filename} 下载失败：${response.status}`);
+                }
+                return response.blob();
+            },
+            applyData: async (blob) => {
+                const form = new FormData();
+                form.append('file', blob, filename);
+                await lukerForm('/api/backgrounds/upload', form);
+            },
+        };
+    }).filter((i) => i.meta.filename);
+}
+
+async function buildAvatarItems() {
+    const names = await lukerJson('POST', '/api/avatars/get', {});
+    if (!Array.isArray(names)) {
+        return [];
+    }
+    return names.map((filename) => ({
+        remotePath: `avatars/${filename}`,
+        kind: 'avatar',
+        fingerprint: '', // 二进制文件：指纹在清单构建后用 HEAD 补
+        meta: { filename: String(filename) },
+        getData: async () => {
+            const response = await fetch(`/User%20Avatars/${encodeURIComponent(filename)}`);
+            if (!response.ok) {
+                throw new Error(`头像 ${filename} 下载失败：${response.status}`);
+            }
+            return response.blob();
+        },
+        applyData: async (blob) => {
+            const form = new FormData();
+            form.append('file', blob, filename);
+            form.append('overwrite_name', filename);
+            await lukerForm('/api/avatars/upload', form);
+        },
+    }));
+}
+
+/** 二进制文件（背景、头像）用 HEAD 的 Last-Modified + 大小当指纹，不用下整文件。 */
+async function fillBinaryFingerprints(items) {
+    const tasks = items.filter((i) => (i.kind === 'background' || i.kind === 'avatar') && !i.fingerprint).map((item) => async () => {
+        const url = item.kind === 'background'
+            ? `/backgrounds/${encodeURIComponent(item.meta.filename)}`
+            : `/User%20Avatars/${encodeURIComponent(item.meta.filename)}`;
+        try {
+            const response = await fetch(url, { method: 'HEAD' });
+            if (!response.ok) {
+                return;
+            }
+            const lastModified = response.headers.get('last-modified') || '';
+            const length = response.headers.get('content-length') || '';
+            if (lastModified || length) {
+                item.fingerprint = `${lastModified}|${length}`;
+            }
+        } catch { /* HEAD 不通就留空指纹，首次必传 */ }
+    });
+    await runPool(tasks, CONCURRENCY);
+}
+
+/** 按设置里的范围，拼出本地全部待同步项。 */
+async function buildLocalInventory() {
+    const settings = getSettings();
+    const scope = settings.scope;
+    const items = [];
+    let characters = [];
+    if (scope.characters || scope.chats) {
+        try {
+            characters = await lukerJson('POST', '/api/characters/all', {});
+            if (!Array.isArray(characters)) {
+                characters = [];
+            }
+        } catch {
+            characters = await lukerJson('GET', `/api/characters/all?account=${encodeURIComponent(getCurrentUserHandle())}`);
+            if (!Array.isArray(characters)) {
+                characters = [];
+            }
+        }
+    }
+    const builders = [];
+    if (scope.characters) {
+        builders.push((async () => items.push(...await buildCharacterItems()))());
+    }
+    if (scope.chats) {
+        builders.push((async () => items.push(...await buildChatItems(characters)))());
+    }
+    if (scope.groups) {
+        builders.push((async () => items.push(...await buildGroupItems()))());
+    }
+    if (scope.settings) {
+        builders.push((async () => items.push(await buildSettingsItem()))());
+    }
+    if (scope.presets) {
+        builders.push((async () => items.push(...await buildPresetItems()))());
+    }
+    if (scope.lorebooks) {
+        builders.push((async () => items.push(...await buildLorebookItems()))());
+    }
+    if (scope.backgrounds) {
+        builders.push((async () => items.push(...await buildBackgroundItems()))());
+    }
+    if (scope.avatars) {
+        builders.push((async () => items.push(...await buildAvatarItems()))());
+    }
+    const results = await Promise.allSettled(builders);
+    const failed = results.filter((r) => r.status === 'rejected');
+    if (failed.length) {
+        console.warn('[webdav-sync] 部分分类清单构建失败', failed.map((r) => r.reason));
+    }
+    await fillBinaryFingerprints(items);
+    return { items, failedCount: failed.length };
+}
+
+// ---- 同步引擎 ----
+// 三种模式共用一份本地清单 + 一份网盘清单 + 一份上次同步的 manifest：
+//   push：本地有、网盘没有 → 传；本地指纹与 manifest 不同 → 传；其余跳过。
+//         本地和网盘相对上次都变了 → 记一次冲突（本地赢，直接覆盖），汇总里告诉用户。
+//   pull：网盘文件相对 manifest 变了（或没有 manifest 记录）→ 下载覆盖本地。
+//         本地独有的不动。
+//   merge：只下载网盘上有、本地没有的；本地已有的一个都不碰。
+
+/** 从远程路径反推类型与参数（pull/merge 下载恢复时用）。 */
+function parseRemotePath(relPath) {
+    const parts = String(relPath).split('/');
+    const head = parts[0];
+    if (head === 'characters' && parts.length === 2) {
+        return { kind: 'character', avatar: parts[1] };
+    }
+    if (head === 'chats' && parts.length === 3) {
+        return { kind: 'chat', charDir: parts[1], fileName: parts[2] };
+    }
+    if (head === 'groupChats' && parts.length === 2) {
+        return { kind: 'groupChat', id: stripJsonlExt(parts[1]) };
+    }
+    if (head === 'groups' && parts.length === 2) {
+        return { kind: 'group', id: stripJsonlExt(parts[1]) };
+    }
+    if (head === 'settings' && parts[1] === 'settings.json') {
+        return { kind: 'setting' };
+    }
+    if (head === 'presets' && parts.length === 3) {
+        return { kind: 'preset', apiId: parts[1], name: stripJsonlExt(parts[2]) };
+    }
+    if (head === 'lorebooks' && parts.length === 2) {
+        return { kind: 'lorebook', name: stripJsonlExt(parts[1]) };
+    }
+    if (head === 'backgrounds' && parts.length === 2) {
+        return { kind: 'background', filename: parts[1] };
+    }
+    if (head === 'avatars' && parts.length === 2) {
+        return { kind: 'avatar', filename: parts[1] };
+    }
+    return null;
+}
+
+/** 按类型把网盘上下来的内容写回酒馆（与清单项的 applyData 同一套接口）。 */
+async function applyRemoteFile(relPath, blob) {
+    const parsed = parseRemotePath(relPath);
+    if (!parsed) {
+        throw new Error(`不知道 ${relPath} 是什么类型，跳过。`);
+    }
+    if (parsed.kind === 'character') {
+        const form = new FormData();
+        form.append('file', blob, parsed.avatar);
+        form.append('file_type', 'png');
+        form.append('preserved_name', stripPngExt(parsed.avatar));
+        await lukerForm('/api/characters/import', form);
+        return;
+    }
+    if (parsed.kind === 'chat') {
+        const text = await blob.text();
+        const lines = text.split('\n').filter((l) => l.trim());
+        if (!lines.length) {
+            throw new Error(`聊天 ${parsed.fileName} 内容为空。`);
+        }
+        const chat = lines.map((l) => JSON.parse(l));
+        await lukerJson('POST', '/api/chats/save', { avatar_url: `${parsed.charDir}.png`, file_name: stripJsonlExt(parsed.fileName), chat, force: true });
+        return;
+    }
+    if (parsed.kind === 'groupChat') {
+        const text = await blob.text();
+        const lines = text.split('\n').filter((l) => l.trim());
+        if (!lines.length) {
+            throw new Error(`群聊 ${parsed.id} 内容为空。`);
+        }
+        const chat = lines.map((l) => JSON.parse(l));
+        await lukerJson('POST', '/api/chats/group/save', { id: parsed.id, chat, force: true });
+        return;
+    }
+    if (parsed.kind === 'group') {
+        await lukerJson('POST', '/api/groups/edit', JSON.parse(await blob.text()));
+        return;
+    }
+    if (parsed.kind === 'setting') {
+        const text = restoreWebdavPassword(await blob.text());
+        await lukerJson('POST', '/api/settings/save', JSON.parse(text));
+        return;
+    }
+    if (parsed.kind === 'preset') {
+        await lukerJson('POST', '/api/presets/save', { apiId: parsed.apiId, name: parsed.name, preset: JSON.parse(await blob.text()) });
+        return;
+    }
+    if (parsed.kind === 'lorebook') {
+        await lukerJson('POST', '/api/worldinfo/edit', { name: parsed.name, data: JSON.parse(await blob.text()) });
+        return;
+    }
+    if (parsed.kind === 'background') {
+        const form = new FormData();
+        form.append('file', blob, parsed.filename);
+        await lukerForm('/api/backgrounds/upload', form);
+        return;
+    }
+    if (parsed.kind === 'avatar') {
+        const form = new FormData();
+        form.append('file', blob, parsed.filename);
+        form.append('overwrite_name', parsed.filename);
+        await lukerForm('/api/avatars/upload', form);
+        return;
+    }
+    throw new Error(`不知道 ${relPath} 是什么类型，跳过。`);
+}
+
+function remoteChangedSinceManifest(remoteEntry, manifestEntry) {
+    if (!manifestEntry) {
+        return true; // 没记录 = 当作变了（首次同步）
+    }
+    if (!remoteEntry) {
+        return false;
+    }
+    const remoteTime = Date.parse(remoteEntry.lastModified || '') || 0;
+    const manifestTime = Number(manifestEntry.mtime || 0);
+    if (remoteTime && manifestTime && remoteTime > manifestTime + 1000) {
+        return true;
+    }
+    if (manifestEntry.size !== undefined && remoteEntry.size !== undefined && manifestEntry.size !== remoteEntry.size) {
+        return true;
+    }
+    return false;
+}
+
+async function runSync(mode) {
+    if (isSyncing) {
+        toastr.warning('正在同步，等这次完成再点。', 'WebDAV 同步');
+        return;
+    }
+    const settings = getSettings();
+    const modeName = SYNC_MODES[mode] || mode;
+    isSyncing = true;
+    const toast = toastr.info(`正在同步（${modeName}）…`, 'WebDAV 同步', { timeOut: 0, extendedTimeOut: 0 });
+    const counts = { uploaded: 0, downloaded: 0, skipped: 0, conflicts: 0, failed: 0, remoteUpdated: 0 };
+    const errors = [];
+    try {
+        const config = getDavConfig();
+        const base = getRemoteDir();
+        await ensureRemoteDir(config, base);
+        setStatus(`正在同步（${modeName}）…`);
+        const { items, failedCount } = await buildLocalInventory();
+        if (failedCount) {
+            counts.failed += failedCount;
+        }
+        const localByPath = new Map(items.map((i) => [i.remotePath, i]));
+        const remoteFiles = await listRemoteRecursive(config, base);
+        const manifest = settings.manifest;
+
+        if (mode === 'push') {
+            const tasks = items.map((item) => async () => {
+                const remoteEntry = remoteFiles[item.remotePath];
+                const manifestEntry = manifest[item.remotePath];
+                const localChanged = !manifestEntry || manifestEntry.fp !== item.fingerprint;
+                const remoteChanged = remoteChangedSinceManifest(remoteEntry, manifestEntry);
+                if (remoteEntry && !localChanged && !remoteChanged) {
+                    counts.skipped++;
+                    return;
+                }
+                if (remoteEntry && localChanged && remoteChanged) {
+                    counts.conflicts++; // 两边都变了：按模式本地赢，直接覆盖
+                }
+                if (remoteEntry && !localChanged && remoteChanged) {
+                    counts.remoteUpdated++; // 本地没变、云端变了：上传模式不管，等拉取模式处理
+                    counts.skipped++;
+                    return;
+                }
+                try {
+                    const data = await item.getData();
+                    const parent = item.remotePath.split('/').slice(0, -1).join('/');
+                    if (parent) {
+                        await ensureRemoteDir(config, `${base}/${parent}`);
+                    }
+                    const putResp = await davFetch(config, `${base}/${item.remotePath}`, { method: 'PUT', body: data });
+                    manifest[item.remotePath] = {
+                        fp: item.fingerprint,
+                        size: remoteFiles[item.remotePath]?.size ?? (data.size ?? 0),
+                        mtime: Date.parse(putResp.headers.get('last-modified') || '') || Date.now(),
+                    };
+                    counts.uploaded++;
+                } catch (err) {
+                    counts.failed++;
+                    errors.push(`${item.remotePath}：${err?.message || err}`);
+                }
+            });
+            await runPool(tasks, CONCURRENCY);
+        } else if (mode === 'pull' || mode === 'merge') {
+            const remotePaths = Object.keys(remoteFiles).filter((p) => parseRemotePath(p) && !p.startsWith('backups/'));
+            const tasks = remotePaths.map((relPath) => async () => {
+                const manifestEntry = manifest[relPath];
+                const remoteEntry = remoteFiles[relPath];
+                const localItem = localByPath.get(relPath);
+                if (mode === 'merge') {
+                    if (localItem) {
+                        counts.skipped++;
+                        return; // 合并模式：本地已有的不动
+                    }
+                } else if (!remoteChangedSinceManifest(remoteEntry, manifestEntry) && localItem) {
+                    counts.skipped++;
+                    return; // 覆盖模式：云端相对上次没变，跳过
+                }
+                try {
+                    const response = await davFetch(config, `${base}/${relPath}`, { method: 'GET' });
+                    const blob = await response.blob();
+                    await applyRemoteFile(relPath, blob);
+                    manifest[relPath] = {
+                        fp: localByPath.get(relPath)?.fingerprint || '',
+                        size: remoteEntry.size,
+                        mtime: Date.parse(remoteEntry.lastModified || '') || Date.now(),
+                    };
+                    counts.downloaded++;
+                } catch (err) {
+                    counts.failed++;
+                    errors.push(`${relPath}：${err?.message || err}`);
+                }
+            });
+            await runPool(tasks, CONCURRENCY);
+        }
+
+        settings.lastSyncAt = new Date().toISOString();
+        const parts = [`${modeName}完成`];
+        if (counts.uploaded) parts.push(`上传 ${counts.uploaded} 个`);
+        if (counts.downloaded) parts.push(`下载 ${counts.downloaded} 个`);
+        if (counts.skipped) parts.push(`跳过 ${counts.skipped} 个`);
+        if (counts.conflicts) parts.push(`冲突 ${counts.conflicts} 个（按模式本地赢，已覆盖）`);
+        if (counts.remoteUpdated) parts.push(`云端有更新 ${counts.remoteUpdated} 个（上传模式未下载）`);
+        if (counts.failed) parts.push(`失败 ${counts.failed} 个`);
+        if (errors.length) parts.push('失败详情：' + errors.slice(0, 5).join('；'));
+        const summary = `上次同步：${new Date(settings.lastSyncAt).toLocaleString()}（${modeName}）\n${parts.join('，')}。`;
+        setStatus(summary);
+        saveSettingsDebounced();
+        if (counts.failed) {
+            toastr.warning(summary, 'WebDAV 同步');
+        } else {
+            toastr.success(summary, 'WebDAV 同步');
+        }
+    } catch (err) {
+        console.error('[webdav-sync] 同步失败', err);
+        const msg = `同步失败：${err?.message || err}`;
+        setStatus(msg);
+        toastr.error(msg, 'WebDAV 同步');
+    } finally {
+        toastr.clear(toast);
+        isSyncing = false;
+    }
+}
+
+// ---- 整包备份 ----
+// 调酒馆自带的整包备份接口，服务端把所选分类打成 zip 流回来，
+// 扩展直接把 zip 传到网盘的 backups/ 目录。默认不含 secrets.json。
+
+function zipSelection() {
+    const settings = getSettings();
+    return {
+        settings: true,
+        secrets: !!settings.includeSecretsZip,
+        characters: true,
+        chats: true,
+        lorebooks: true,
+        presets: true,
+        assets: true,
+        extensions: true,
+        globalExtensions: false,
+        vectors: false,
+    };
+}
+
+async function runZipBackup() {
+    if (isZipping) {
+        toastr.warning('正在整包备份，等这次完成再点。', 'WebDAV 同步');
+        return;
+    }
+    isZipping = true;
+    const toast = toastr.info('正在打包上传整包备份…', 'WebDAV 同步', { timeOut: 0, extendedTimeOut: 0 });
+    try {
+        const config = getDavConfig();
+        const base = getRemoteDir();
+        const handle = getCurrentUserHandle();
+        await ensureRemoteDir(config, `${base}/backups`);
+        setStatus('正在整包备份…');
+        const response = await fetch('/api/users/backup', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ handle, selection: zipSelection() }),
+        });
+        if (!response.ok) {
+            const text = await response.text().catch(() => '');
+            throw new Error(`整包备份接口失败：${response.status} ${text.slice(0, 200) || response.statusText}`);
+        }
+        const zipBlob = await response.blob();
+        const now = new Date();
+        const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+        const remotePath = `${base}/backups/${handle}-${stamp}.zip`;
+        await davFetch(config, remotePath, { method: 'PUT', body: zipBlob });
+        const sizeMB = (zipBlob.size / 1024 / 1024).toFixed(1);
+        const msg = `整包备份完成：${remotePath}（${sizeMB} MB）。恢复时在酒馆设置里用备份恢复功能选这个 zip 导入。`;
+        setStatus(msg);
+        toastr.success(msg, 'WebDAV 同步');
+    } catch (err) {
+        console.error('[webdav-sync] 整包备份失败', err);
+        const msg = `整包备份失败：${err?.message || err}`;
+        setStatus(msg);
+        toastr.error(msg, 'WebDAV 同步');
+    } finally {
+        toastr.clear(toast);
+        isZipping = false;
+    }
+}
+
+// ---- 界面 ----
+
+function addMenuButton() {
+    const container = document.getElementById('extensionsMenu');
+    if (!container) {
+        return;
+    }
+    // 注意：图标本身的 .extensionsMenuExtensionButton 是 pointer-events: none，
+    // 点击事件必须挂在外层 list-group-item 上（gallery / caption 都是这个结构），
+    // 直接给图标绑 click 永远点不了（2026-11-28 踩过）。
+    if (!document.getElementById('webdav_sync_menu_button')) {
+        const button = document.createElement('div');
+        button.id = 'webdav_sync_menu_button';
+        button.classList.add('list-group-item', 'flex-container', 'flexGap5');
+        const icon = document.createElement('div');
+        icon.classList.add('fa-solid', 'fa-cloud-arrow-up', 'extensionsMenuExtensionButton');
+        const text = document.createElement('span');
+        text.textContent = 'WebDAV 同步';
+        button.appendChild(icon);
+        button.appendChild(text);
+        button.title = '按设置里选的模式同步到 WebDAV 网盘';
+        button.addEventListener('click', () => runSync(getSettings().mode));
+        container.appendChild(button);
+    }
+    if (!document.getElementById('webdav_zip_menu_button')) {
+        const zipButton = document.createElement('div');
+        zipButton.id = 'webdav_zip_menu_button';
+        zipButton.classList.add('list-group-item', 'flex-container', 'flexGap5');
+        const zipIcon = document.createElement('div');
+        zipIcon.classList.add('fa-solid', 'fa-file-zipper', 'extensionsMenuExtensionButton');
+        const zipText = document.createElement('span');
+        zipText.textContent = '整包备份到网盘';
+        zipButton.appendChild(zipIcon);
+        zipButton.appendChild(zipText);
+        zipButton.title = '整包备份：服务端打包全部数据成 zip 传到网盘';
+        zipButton.addEventListener('click', runZipBackup);
+        container.appendChild(zipButton);
+    }
+}
+
+function bindSettings() {
+    const settings = getSettings();
+    $('#webdav_server_url').val(settings.serverUrl);
+    $('#webdav_username').val(settings.username);
+    $('#webdav_password').val(settings.password);
+    $('#webdav_remote_dir').val(settings.remoteDir);
+    $('#webdav_mode').val(settings.mode);
+    $('#webdav_scope_chats').prop('checked', !!settings.scope.chats);
+    $('#webdav_scope_characters').prop('checked', !!settings.scope.characters);
+    $('#webdav_scope_presets').prop('checked', !!settings.scope.presets);
+    $('#webdav_scope_settings').prop('checked', !!settings.scope.settings);
+    $('#webdav_scope_lorebooks').prop('checked', !!settings.scope.lorebooks);
+    $('#webdav_scope_backgrounds').prop('checked', !!settings.scope.backgrounds);
+    $('#webdav_scope_avatars').prop('checked', !!settings.scope.avatars);
+    $('#webdav_scope_groups').prop('checked', !!settings.scope.groups);
+    $('#webdav_auto_sync').prop('checked', !!settings.autoSync);
+    $('#webdav_auto_interval').val(String(settings.autoInterval));
+    $('#webdav_include_secrets_zip').prop('checked', !!settings.includeSecretsZip);
+    if (settings.lastSyncAt) {
+        setStatus(settings.lastSummary || `上次同步：${new Date(settings.lastSyncAt).toLocaleString()}。`);
+    }
+
+    $('#webdav_server_url').on('input', function () {
+        settings.serverUrl = String($(this).val() || '').trim();
+        saveSettingsDebounced();
+    });
+    $('#webdav_username').on('input', function () {
+        settings.username = String($(this).val() || '').trim();
+        saveSettingsDebounced();
+    });
+    $('#webdav_password').on('input', function () {
+        settings.password = String($(this).val() || '');
+        saveSettingsDebounced();
+    });
+    $('#webdav_remote_dir').on('input', function () {
+        settings.remoteDir = String($(this).val() || '').trim();
+        saveSettingsDebounced();
+    });
+    $('#webdav_mode').on('change', function () {
+        settings.mode = String($(this).val());
+        saveSettingsDebounced();
+    });
+    const scopeIds = {
+        chats: '#webdav_scope_chats',
+        characters: '#webdav_scope_characters',
+        presets: '#webdav_scope_presets',
+        settings: '#webdav_scope_settings',
+        lorebooks: '#webdav_scope_lorebooks',
+        backgrounds: '#webdav_scope_backgrounds',
+        avatars: '#webdav_scope_avatars',
+        groups: '#webdav_scope_groups',
+    };
+    for (const [key, selector] of Object.entries(scopeIds)) {
+        $(selector).on('change', function () {
+            settings.scope[key] = !!$(this).prop('checked');
+            saveSettingsDebounced();
+        });
+    }
+    $('#webdav_auto_sync').on('change', function () {
+        settings.autoSync = !!$(this).prop('checked');
+        saveSettingsDebounced();
+        restartAutoSyncTimer();
+    });
+    $('#webdav_auto_interval').on('change', function () {
+        settings.autoInterval = Number($(this).val()) || 360;
+        saveSettingsDebounced();
+        restartAutoSyncTimer();
+    });
+    $('#webdav_include_secrets_zip').on('change', function () {
+        settings.includeSecretsZip = !!$(this).prop('checked');
+        saveSettingsDebounced();
+    });
+    $('#webdav_btn_test').on('click', async () => {
+        const btn = $('#webdav_btn_test');
+        btn.prop('disabled', true);
+        try {
+            const msg = await testConnection();
+            setStatus(msg);
+            toastr.success(msg, 'WebDAV 同步');
+        } catch (err) {
+            const msg = `连接失败：${err?.message || err}`;
+            setStatus(msg);
+            toastr.error(msg, 'WebDAV 同步');
+        } finally {
+            btn.prop('disabled', false);
+        }
+    });
+    $('#webdav_btn_sync').on('click', () => runSync(getSettings().mode));
+    $('#webdav_btn_zip').on('click', runZipBackup);
+}
+
+function restartAutoSyncTimer() {
+    if (autoSyncTimer) {
+        clearInterval(autoSyncTimer);
+        autoSyncTimer = null;
+    }
+    const settings = getSettings();
+    if (!settings.autoSync || !settings.autoInterval) {
+        return;
+    }
+    autoSyncTimer = setInterval(() => {
+        if (document.hidden || isSyncing) {
+            return;
+        }
+        runSync(getSettings().mode);
+    }, settings.autoInterval * 60 * 1000);
+}
+
+export async function init() {
+    getSettings();
+    const settingsHtml = await renderExtensionTemplateAsync(getExtensionPath(), 'settings');
+    $('#extensions_settings').append(settingsHtml);
+    bindSettings();
+    addMenuButton();
+    restartAutoSyncTimer();
+}
