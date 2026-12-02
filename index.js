@@ -288,11 +288,15 @@ async function propfindDir(config, relPath) {
 async function listRemoteRecursive(config, basePath) {
     const files = {};
     const warnings = [];
+    let baseMissing = false;
     const walk = async (dir) => {
         let entries;
         try {
             entries = await propfindDir(config, dir);
         } catch (err) {
+            if (dir === basePath && err?.status === 404) {
+                baseMissing = true; // 根目录本身不存在：后面 push 全是 409，不如直接停掉报清楚
+            }
             warnings.push(`${dir}：远程清单读取失败：${err?.message || err}`);
             return;
         }
@@ -306,10 +310,23 @@ async function listRemoteRecursive(config, basePath) {
         }
     };
     await walk(basePath);
-    return { files, warnings };
+    return { files, warnings, baseMissing };
 }
 
-/** 逐级 MKCOL 建目录；405（已存在）当成功；建过的目录本页内不再重复建。 */
+/** PROPFIND Depth 0 查一个路径是不是真实存在的目录（MKCOL 回 405 不可全信：
+ *  有的服务端（实测 2026-12-02：根目录根本不存在，MKCOL 却不报错，后续全是 409）
+ *  对建不出来的目录也回 405，照单全收就会一路 409 失败几百个）。 */
+async function remoteDirExists(config, relPath) {
+    try {
+        const response = await davFetch(config, relPath, { method: 'PROPFIND', depth: 0, headers: { 'Content-Type': 'application/xml; charset=utf-8' }, body: '<?xml version="1.0" encoding="utf-8"?><propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>' });
+        const entries = parsePropfindXml(await response.text(), config);
+        return entries.some((e) => e.isCollection);
+    } catch {
+        return false;
+    }
+}
+
+/** 逐级 MKCOL 建目录；405（已存在）要再 PROPFIND 核实一次才算数；建过的目录本页内不再重复建。 */
 const ensuredDirs = new Set();
 async function ensureRemoteDir(config, relPath) {
     const parts = String(relPath).split('/').filter(Boolean);
@@ -327,8 +344,12 @@ async function ensureRemoteDir(config, relPath) {
             await davFetch(config, current, { method: 'MKCOL' });
         } catch (err) {
             if (err.status === 405) {
-                ensuredDirs.add(key);
-                continue; // 已存在
+                // 405 不等于目录真的存在：核实一次，不是目录就直接报错，别往下传几百个文件再 409
+                if (await remoteDirExists(config, current)) {
+                    ensuredDirs.add(key);
+                    continue; // 真的存在
+                }
+                throw new Error(`目录 ${current} 建不出来：服务器对建目录请求回了 405（已存在），但该路径并不是一个已存在的目录。请检查 WebDAV 地址是否正确、账号是否有写入权限，或先在网盘网页里手动建好这个目录再同步。`);
             }
             throw err;
         }
@@ -1034,6 +1055,7 @@ async function runSync(mode) {
     const settings = getSettings();
     const modeName = SYNC_MODES[mode] || mode;
     isSyncing = true;
+    ensuredDirs.clear(); // 每轮重建一次目录缓存：网盘上删了目录、上一轮的缓存会以为还在，直接跳过 MKCOL 全是 409
     showSyncProgressToast(`正在准备清单（${modeName}）…`);
     const counts = { uploaded: 0, downloaded: 0, skipped: 0, conflicts: 0, failed: 0, remoteUpdated: 0 };
     const errors = [];
@@ -1051,9 +1073,14 @@ async function runSync(mode) {
             errors.push(...failedDetails);
         }
         const localByPath = new Map(items.map((i) => [i.remotePath, i]));
-        const { files: remoteFiles, warnings: remoteWarnings } = await listRemoteRecursive(config, base);
+        const { files: remoteFiles, warnings: remoteWarnings, baseMissing } = await listRemoteRecursive(config, base);
         if (remoteWarnings.length) {
             warnings.push(...remoteWarnings);
+        }
+        if (baseMissing) {
+            // 根目录不存在（前面建目录那步没报错，说明服务器的 MKCOL 回应不可信）：
+            // 直接停掉，别往下传几百个文件再一个个 409
+            throw new Error(`网盘上的目录 ${base} 不存在，自动建目录也没有成功。请检查 WebDAV 地址是否正确、账号是否有写入权限，或先在网盘网页里手动建好 ${base} 这个目录再同步。`);
         }
         const manifest = settings.manifest;
 
