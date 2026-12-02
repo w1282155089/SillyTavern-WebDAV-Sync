@@ -108,7 +108,7 @@ function hashString(str) {
         const ch = str.charCodeAt(i);
         h1 = Math.imul(h1 ^ ch, 2654435761);
         h2 = Math.imul(h2 ^ ch, 1597334677);
-    }
+
     h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
     h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
     return (h2 >>> 0).toString(16) + (h1 >>> 0).toString(16);
@@ -186,15 +186,25 @@ function davUrl(config, relPath) {
     return encoded ? `${config.serverUrl}/${encoded}` : config.serverUrl;
 }
 
-async function davFetch(config, relPath, { method, body, headers = {}, depth } = {}) {
+async function davFetch(config, relPath, { method, body, headers = {}, depth, timeoutMs } = {}) {
     const allHeaders = davHeaders(config, headers);
     if (depth !== undefined) {
         allHeaders['Depth'] = String(depth);
     }
+    // 默认 30 秒超时：没超时的 fetch 一旦挂住就永远没反应，测试按钮会一直灰着、
+    // 状态栏也没有任何提示（2026-12-02 用户报“点测试连接，一直没反应”）。
+    // PUT 传大文件（整包 zip 可能上百 MB）不受这个限，调用方传 timeoutMs: 0 关掉。
+    if (timeoutMs === undefined) {
+        timeoutMs = method === 'PUT' ? 0 : 30000;
+    }
+    const signal = timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined;
     let response;
     try {
-        response = await fetch(davUrl(config, relPath), { method, body, headers: allHeaders });
+        response = await fetch(davUrl(config, relPath), { method, body, headers: allHeaders, signal });
     } catch (err) {
+        if (err?.name === 'TimeoutError') {
+            throw new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒无响应）。服务器或中间链路太慢，先检查地址对不对，稍后再试。`);
+        }
         // fetch 本身抛错：浏览器直接拦了请求。最常见是跨域（WebDAV 服务器没回 CORS 头，
         // 如坚果云），也可能是地址错、网络不通，或大文件被中间层（Cloudflare 隧道单请求约 100MB）掐断。
         throw new Error(`连不上 WebDAV 服务器（${err?.message || '网络错误'}）。先检查地址对不对；如果地址没错，可能是跨域被拦（比如坚果云不支持浏览器跨域访问，需要在服务端开 CORS 或走中转服务），也可能是文件太大被中间层拦截。`);
@@ -1335,6 +1345,7 @@ function bindSettings() {
     $('#webdav_btn_test').on('click', async () => {
         const btn = $('#webdav_btn_test');
         btn.prop('disabled', true);
+        setStatus('正在测试连接…'); // 先给一句可见反馈，不然慢网络下按钮灰着、半天没动静
         try {
             const msg = await testConnection();
             setStatus(msg);
