@@ -4,9 +4,11 @@
 
 ## 用法
 
-1. 刷新酒馆页面 → 扩展设置里找到「WebDAV 同步」→ 填 WebDAV 地址、用户名、密码。
-   网盘目录留空时，默认同步到网盘根目录下的 `SillyTavern-WebDAV-Sync`。
-2. 选同步模式，点「立即同步」（魔法棒菜单里也有「WebDAV 同步」按钮，按设置里选的模式跑）。
+1. 刷新酒馆页面 → 扩展设置里找到「WebDAV 同步」→ 先选备份渠道：
+   WebDAV 就填地址、用户名、密码（网盘目录留空时默认同步到网盘根目录下的
+   `SillyTavern-WebDAV-Sync`）；GitHub 就填仓库（owner/repo）、分支、PAT，
+   仓库内目录留空默认 `SillyTavern-Backup`。
+2. 选同步模式，点「立即同步」（魔法棒菜单里也有「WebDAV 同步」按钮，按设置里选的渠道和模式跑）。
 
 ## 三种模式
 
@@ -53,9 +55,29 @@ SillyTavern-WebDAV-Sync/
 
 恢复整包时，在酒馆设置里用自带的备份恢复功能，选网盘上下回来的 zip 导入即可。
 
+## GitHub 仓库渠道（v1.1.0 新增）
+
+逐文件同步到指定仓库的指定目录，和 WebDAV 渠道共用同一套三模式与清单逻辑，
+两个渠道各记一份同步记录（`manifest` / `githubManifest`），互不干扰。
+
+- **认证**：个人访问令牌（PAT）。GitHub → Settings → Developer settings →
+  Personal access tokens，建 classic 令牌勾 `repo` 权限，或 fine-grained 令牌
+  给该仓库 Contents 读写权限。令牌只保存在酒馆设置里，同步 settings.json 时
+  会被去掉再上传（恢复时用本地的补回去），不要发给任何人。
+- **实现**：走 Git Data API，不用 Contents API 逐个文件提交。一次同步只打一个
+  commit：先 GET 递归 tree 拿到仓库现状（只传变了的文件），变了的文件逐个
+  POST `/git/blobs`，再 POST `/git/trees`（以旧 tree 为底）、POST `/git/commits`、
+  PATCH ref。空仓库（还没有任何 commit）时首次同步会自动建分支。
+  变化判断拿 blob 的 sha 比对（tree 里没有时间戳）。
+- **限制**：GitHub 单个仓库建议 1GB 以内。备份里背景图、角色图是大文件，
+  仓库会慢慢变大；太大时可以在 GitHub 网页上删旧 commit 或换新仓库。
+  API 限流 5000 次/小时（已登录），一次全量同步约几百次调用，够用。
+- **整包备份目前只走 WebDAV**：GitHub 渠道只做逐文件同步。
+
 ## 实现
 
 - `index.js`：WebDAV 客户端（MKCOL / PROPFIND / PUT / GET，Basic 认证）、
+  GitHub 客户端（Git Data API：tree / blob / commit / ref，Bearer 令牌）、
   酒馆接口（角色、聊天、预设、设置、世界书、背景、头像、群组）、同步引擎。
 - 酒馆接口都走同源 fetch，登录态 cookie 自动带上；POST 带 `X-CSRF-Token`
  （`script.js` 导出的 `getRequestHeaders()`）。聊天恢复走 `/api/chats/save`
@@ -65,8 +87,9 @@ SillyTavern-WebDAV-Sync/
 
 ## 注意
 
-- 账号密码只保存在酒馆 `extension_settings` 里，只发给你的 WebDAV 服务器。
-  同步 settings.json 时，本扩展自己的密码字段会先去掉再上传，恢复时用本地的补回去。
+- 账号密码（WebDAV）与 PAT（GitHub）只保存在酒馆 `extension_settings` 里，
+  只发给你的 WebDAV 服务器 / GitHub API。
+  同步 settings.json 时，本扩展自己的密码与令牌字段会先去掉再上传，恢复时用本地的补回去。
   但 settings.json 里还可能有其他扩展保存的令牌（比如生图扩展的 Gitee 令牌），
   介意的话可以把「设置」这一项取消勾选。
 - 用户头像恢复时服务端会用 Jimp 重新裁剪/缩放，不是原字节写回，画质可能有细微变化。
