@@ -1,0 +1,81 @@
+<div class="webdav-sync-settings">
+    <div class="inline-drawer">
+        <div class="inline-drawer-toggle inline-drawer-header">
+            <b>WebDAV 同步</b>
+            <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+        </div>
+        <div class="inline-drawer-content">
+            <p class="notes">把酒馆数据同步到 WebDAV 网盘（坚果云、Nextcloud、OpenList 等都行）。默认逐文件同步：聊天、角色卡、预设、设置、世界书、背景、头像、群组。三种模式：本地上传覆盖云端 / 云端覆盖本地 / 拉取云端合并到本地（只补本地没有的）。另外有个整包备份按钮，调酒馆自带的整包备份接口把全部数据打成一个 zip 传上去。</p>
+            <label for="webdav_server_url">WebDAV 地址</label>
+            <input id="webdav_server_url" class="text_pole" type="text" placeholder="例如 https://dav.jianguoyun.com/dav" />
+            <label for="webdav_username">用户名</label>
+            <input id="webdav_username" class="text_pole" type="text" autocomplete="username" />
+            <label for="webdav_password">密码</label>
+            <input id="webdav_password" class="text_pole" type="password" autocomplete="current-password" />
+            <p class="notes">账号密码只保存在酒馆设置里，不会发给除你的 WebDAV 服务器以外的任何地方。同步 settings.json 时，本扩展自己的密码字段会被去掉再上传（恢复时用本地的补回去）。</p>
+            <label for="webdav_remote_dir">网盘目录</label>
+            <input id="webdav_remote_dir" class="text_pole" type="text" placeholder="留空默认 SillyTavern-WebDAV-Sync" />
+            <label for="webdav_mode">同步模式</label>
+            <select id="webdav_mode" class="text_pole">
+                <option value="push">本地上传覆盖云端（备份）</option>
+                <option value="pull">云端覆盖本地（恢复）</option>
+                <option value="merge">拉取云端合并到本地（只补没有的）</option>
+            </select>
+            <p class="notes">三个模式的区别：上传模式只往网盘传，不动本地；覆盖模式从网盘下载，同名文件直接覆盖本地；合并模式也从网盘下载，但本地已有的文件不动，只把网盘上有、本地没有的补回来。删除不同步，任何一边删了文件都不会删另一边的。</p>
+            <label>同步内容</label>
+            <label class="checkbox_label" for="webdav_scope_chats">
+                <input id="webdav_scope_chats" type="checkbox" />
+                <span>聊天记录（含群聊）</span>
+            </label>
+            <label class="checkbox_label" for="webdav_scope_characters">
+                <input id="webdav_scope_characters" type="checkbox" />
+                <span>角色卡</span>
+            </label>
+            <label class="checkbox_label" for="webdav_scope_presets">
+                <input id="webdav_scope_presets" type="checkbox" />
+                <span>预设（OpenAI / instruct / context / sysprompt 等）</span>
+            </label>
+            <label class="checkbox_label" for="webdav_scope_settings">
+                <input id="webdav_scope_settings" type="checkbox" />
+                <span>设置（settings.json）</span>
+            </label>
+            <label class="checkbox_label" for="webdav_scope_lorebooks">
+                <input id="webdav_scope_lorebooks" type="checkbox" />
+                <span>世界书</span>
+            </label>
+            <label class="checkbox_label" for="webdav_scope_backgrounds">
+                <input id="webdav_scope_backgrounds" type="checkbox" />
+                <span>背景图</span>
+            </label>
+            <label class="checkbox_label" for="webdav_scope_avatars">
+                <input id="webdav_scope_avatars" type="checkbox" />
+                <span>用户头像</span>
+            </label>
+            <label class="checkbox_label" for="webdav_scope_groups">
+                <input id="webdav_scope_groups" type="checkbox" />
+                <span>群组</span>
+            </label>
+            <label class="checkbox_label" for="webdav_auto_sync">
+                <input id="webdav_auto_sync" type="checkbox" />
+                <span>定时自动同步（按上面选的模式跑）</span>
+            </label>
+            <label for="webdav_auto_interval">自动同步间隔</label>
+            <select id="webdav_auto_interval" class="text_pole">
+                <option value="30">每 30 分钟</option>
+                <option value="60">每小时</option>
+                <option value="360">每 6 小时</option>
+                <option value="1440">每天</option>
+            </select>
+            <label class="checkbox_label" for="webdav_include_secrets_zip">
+                <input id="webdav_include_secrets_zip" type="checkbox" />
+                <span>整包备份时包含 secrets.json（内含各渠道 API 密钥，默认不含）</span>
+            </label>
+            <div class="webdav-sync-buttons">
+                <input id="webdav_btn_test" class="menu_button" type="button" value="测试连接" />
+                <input id="webdav_btn_sync" class="menu_button" type="button" value="立即同步" />
+                <input id="webdav_btn_zip" class="menu_button" type="button" value="整包备份到网盘" />
+            </div>
+            <div id="webdav_status" class="webdav-sync-status notes">尚未同步。</div>
+        </div>
+    </div>
+</div>
