@@ -1,1 +1,1 @@
-{"author":"Muse","css":"style.css","display_name":"WebDAV 同步","homePage":"https://github.com/w1282155089/SillyTavern-WebDAV-Sync","hooks":{"activate":"init"},"js":"index.js","loading_order":200,"version":"1.1.0"}
+{"author":"Muse","css":"style.css","display_name":"WebDAV 同步","homePage":"https://github.com/w1282155089/SillyTavern-WebDAV-Sync","hooks":{"activate":"init"},"js":"index.js","loading_order":200,"version":"1.2.0"}
