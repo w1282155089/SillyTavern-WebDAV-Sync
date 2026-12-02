@@ -291,7 +291,10 @@ async function ensureRemoteDir(config, relPath) {
             continue;
         }
         try {
-            await davFetch(config, current, { method: 'MKCOL', headers: { 'Content-Type': 'application/xml; charset=utf-8' }, body: '<?xml version="1.0" encoding="utf-8"?><mkcol xmlns="DAV:"></mkcol>' });
+            // MKCOL 不带 body：带 XML 体的 MKCOL 会被 mod_dav（InfiniCLOUD/TeraCLOUD）与
+            // go-webdav（OpenList/Alist）以 415 拒绝；空体建目录是各家都接受的标准写法。
+            // 经 Cloudflare 隧道的 chunked 问题由 CORS 代理的规范化兜底，不用再靠 body 绕。
+            await davFetch(config, current, { method: 'MKCOL' });
         } catch (err) {
             if (err.status === 405) {
                 ensuredDirs.add(key);
