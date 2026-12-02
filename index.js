@@ -8,6 +8,9 @@
 // 删除不同步，任何一边删了文件都不会删另一边的。
 // 另外有个整包备份：调酒馆自带的 POST /api/users/backup，服务端把全部数据
 // 打成 zip，扩展直接把 zip 传到网盘（默认不含 secrets.json）。
+// 远程目录结构与酒馆服务端目录树一致：data/<账号>/characters、chats、worlds…
+// （浏览器扩展只能通过接口取到当前账号自己的数据，config.yaml、README.md、
+// data/_cache 等服务端文件和 default-user/（别的账号）同步不了，不在清单里。）
 // 账号密码只存在酒馆 extension_settings 里；同步 settings.json 时，本扩展
 // 自己的密码字段会先去掉再上传，恢复时用本地的补回去。
 import {
@@ -38,6 +41,26 @@ function getExtensionPath() {
 const DEFAULT_REMOTE_DIR = 'SillyTavern-WebDAV-Sync';
 const DEFAULT_GITHUB_DIR = 'SillyTavern-Backup';
 const PRESET_API_IDS = ['kobold', 'koboldhorde', 'novel', 'textgenerationwebui', 'openai', 'instruct', 'context', 'sysprompt', 'reasoning'];
+// 预设在磁盘上的文件夹名（与接口的 apiId 不一样）：
+// openai → OpenAI Settings，kobold/koboldhorde 共用 KoboldAI Settings，
+// novel → NovelAI Settings，textgenerationwebui → TextGen Settings，
+// instruct/context/sysprompt/reasoning 与 apiId 同名。
+const PRESET_DIRS = {
+    kobold: 'KoboldAI Settings',
+    koboldhorde: 'KoboldAI Settings',
+    novel: 'NovelAI Settings',
+    textgenerationwebui: 'TextGen Settings',
+    openai: 'OpenAI Settings',
+    instruct: 'instruct',
+    context: 'context',
+    sysprompt: 'sysprompt',
+    reasoning: 'reasoning',
+};
+
+/** 远程路径前缀：data/<当前账号>，与服务端磁盘上的 data/w1282155089/ 一致。 */
+function userDataPrefix() {
+    return `data/${getCurrentUserHandle()}`;
+}
 const CONCURRENCY = 4; // 同时传几个文件
 const SYNC_MODES = {
     push: '本地上传覆盖云端',
@@ -654,10 +677,10 @@ async function runPool(tasks, limit) {
 // ---- 本地清单 ----
 // 每一项：{remotePath, kind, fingerprint, getData(), applyData(blob)}
 // kind 决定下载恢复时走哪个写回接口；fingerprint 用于判断本地变没变。
-// 远程路径按分类镜像本地结构：
-//   characters/<头像>.png、chats/<角色>/<文件>.jsonl、groupChats/<群聊id>.jsonl、
-//   groups/<id>.json、settings/settings.json、presets/<apiId>/<名>.json、
-//   lorebooks/<名>.json、backgrounds/<文件>、avatars/<文件>
+// 远程路径按服务端目录树镜像（data/<账号>/…，与磁盘上的 data/w1282155089/ 一致）：
+//   data/<账号>/characters/<头像>.png、chats/<角色>/<文件>.jsonl、group chats/<群聊id>.jsonl、
+//   groups/<id>.json、settings.json、OpenAI Settings/<名>.json（预设按磁盘文件夹名）、
+//   worlds/<名>.json、backgrounds/<文件>、User Avatars/<文件>、backups/<账号>-<时间戳>.zip
 
 function jsonBlob(obj) {
     return new Blob([typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2)], { type: 'application/json' });
@@ -723,7 +746,7 @@ async function buildCharacterItems() {
         const avatar = String(card.avatar);
         const fingerprint = hashString(JSON.stringify(card));
         return {
-            remotePath: `characters/${avatar}`,
+            remotePath: `${userDataPrefix()}/characters/${avatar}`,
             kind: 'character',
             fingerprint,
             meta: { avatar },
@@ -761,7 +784,7 @@ async function buildChatItems(characters) {
             }
             const fingerprint = `${entry.sort_time || ''}|${entry.chat_items || ''}|${entry.file_size || ''}`;
             items.push({
-                remotePath: `chats/${charDir}/${fileName}`,
+                remotePath: `${userDataPrefix()}/chats/${charDir}/${fileName}`,
                 kind: 'chat',
                 fingerprint,
                 meta: { avatar, fileName },
@@ -797,7 +820,7 @@ async function buildGroupItems() {
             continue;
         }
         items.push({
-            remotePath: `groups/${id}.json`,
+            remotePath: `${userDataPrefix()}/groups/${id}.json`,
             kind: 'group',
             fingerprint: hashString(JSON.stringify(group)),
             meta: { id },
@@ -819,7 +842,7 @@ async function buildGroupItems() {
             } catch { /* 没有元数据就用空指纹，首次必传 */ }
             const fingerprint = info ? `${info.sort_time || ''}|${info.chat_items || ''}|${info.file_size || ''}` : '';
             items.push({
-                remotePath: `groupChats/${cid}.jsonl`,
+                remotePath: `${userDataPrefix()}/group chats/${cid}.jsonl`,
                 kind: 'groupChat',
                 fingerprint,
                 meta: { id: cid },
@@ -849,7 +872,7 @@ async function buildSettingsItem() {
         throw new Error('设置读取为空。');
     }
     return {
-        remotePath: 'settings/settings.json',
+        remotePath: `${userDataPrefix()}/settings.json`,
         kind: 'setting',
         fingerprint: hashString(settingsText),
         meta: {},
@@ -878,7 +901,7 @@ async function buildPresetItems() {
         for (const name of names) {
             const preset = unwrapResource(await lukerJson('GET', `/api/presets/get?apiId=${encodeURIComponent(apiId)}&name=${encodeURIComponent(name)}&account=${encodeURIComponent(handle)}`));
             items.push({
-                remotePath: `presets/${apiId}/${name}.json`,
+                remotePath: `${userDataPrefix()}/${PRESET_DIRS[apiId] || apiId}/${name}.json`,
                 kind: 'preset',
                 fingerprint: hashString(JSON.stringify(preset)),
                 meta: { apiId, name },
@@ -904,7 +927,7 @@ async function buildLorebookItems() {
     return names.map((name) => {
         const doc = data[name] || { entries: {} };
         return {
-            remotePath: `lorebooks/${name}.json`,
+            remotePath: `${userDataPrefix()}/worlds/${name}.json`,
             kind: 'lorebook',
             fingerprint: hashString(JSON.stringify(doc)),
             meta: { name },
@@ -922,7 +945,7 @@ async function buildBackgroundItems() {
     return images.map((img) => {
         const filename = String(img.filename || '');
         return {
-            remotePath: `backgrounds/${filename}`,
+            remotePath: `${userDataPrefix()}/backgrounds/${filename}`,
             kind: 'background',
             fingerprint: '', // 二进制文件：指纹在清单构建后用 HEAD 补
             meta: { filename },
@@ -948,7 +971,7 @@ async function buildAvatarItems() {
         return [];
     }
     return names.map((filename) => ({
-        remotePath: `avatars/${filename}`,
+        remotePath: `${userDataPrefix()}/User Avatars/${filename}`,
         kind: 'avatar',
         fingerprint: '', // 二进制文件：指纹在清单构建后用 HEAD 补
         meta: { filename: String(filename) },
@@ -1069,6 +1092,43 @@ async function buildLocalInventory() {
 /** 从远程路径反推类型与参数（pull/merge 下载恢复时用）。 */
 function parseRemotePath(relPath) {
     const parts = String(relPath).split('/');
+    // 新布局：data/<账号>/…（与服务端磁盘目录树一致，v1.2.0 起）
+    if (parts[0] === 'data' && parts.length >= 3) {
+        const head = parts[2];
+        const rest = parts.slice(3);
+        if (head === 'characters' && rest.length === 1) {
+            return { kind: 'character', avatar: rest[0] };
+        }
+        if (head === 'chats' && rest.length === 2) {
+            return { kind: 'chat', charDir: rest[0], fileName: rest[1] };
+        }
+        if (head === 'group chats' && rest.length === 1) {
+            return { kind: 'groupChat', id: stripJsonlExt(rest[0]) };
+        }
+        if (head === 'groups' && rest.length === 1) {
+            return { kind: 'group', id: stripJsonlExt(rest[0]) };
+        }
+        if (head === 'settings.json' && rest.length === 0) {
+            return { kind: 'setting' };
+        }
+        const presetDirs = ['KoboldAI Settings', 'NovelAI Settings', 'TextGen Settings', 'OpenAI Settings', 'instruct', 'context', 'sysprompt', 'reasoning'];
+        if (rest.length === 1 && presetDirs.includes(head)) {
+            // kobold 与 koboldhorde 共用 KoboldAI Settings，拉回来时按 kobold 存，
+            // 磁盘上本来就是同一个文件，不影响
+            const apiId = Object.keys(PRESET_DIRS).find((k) => PRESET_DIRS[k] === head) || head;
+            return { kind: 'preset', apiId, name: stripJsonlExt(rest[0]) };
+        }
+        if (head === 'worlds' && rest.length === 1) {
+            return { kind: 'lorebook', name: stripJsonlExt(rest[0]) };
+        }
+        if (head === 'backgrounds' && rest.length === 1) {
+            return { kind: 'background', filename: rest[0] };
+        }
+        if (head === 'User Avatars' && rest.length === 1) {
+            return { kind: 'avatar', filename: rest[0] };
+        }
+    }
+    // 旧布局（v1.1.0 以前）：还能认出来，老备份照样能拉回来，不会变砖
     const head = parts[0];
     if (head === 'characters' && parts.length === 2) {
         return { kind: 'character', avatar: parts[1] };
@@ -1370,7 +1430,7 @@ async function runSync(mode) {
                 }
             }
         } else if (mode === 'pull' || mode === 'merge') {
-            const remotePaths = Object.keys(remoteFiles).filter((p) => parseRemotePath(p) && !p.startsWith('backups/'));
+            const remotePaths = Object.keys(remoteFiles).filter((p) => parseRemotePath(p) && !p.split('/').includes('backups'));
             const tasks = remotePaths.map((relPath) => async () => {
                 const manifestEntry = manifest[relPath];
                 const remoteEntry = remoteFiles[relPath];
@@ -1435,7 +1495,7 @@ async function runSync(mode) {
 
 // ---- 整包备份 ----
 // 调酒馆自带的整包备份接口，服务端把所选分类打成 zip 流回来，
-// 扩展直接把 zip 传到网盘的 backups/ 目录。默认不含 secrets.json。
+// 扩展直接把 zip 传到网盘的 data/<账号>/backups/ 目录。默认不含 secrets.json。
 
 function zipSelection() {
     const settings = getSettings();
@@ -1479,11 +1539,11 @@ async function runZipBackup() {
         const now = new Date();
         const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
         const fileName = `${handle}-${stamp}.zip`;
-        const remotePath = `${base}/backups/${fileName}`;
+        const remotePath = `${base}/data/${handle}/backups/${fileName}`;
         try {
             // 建目录和 PUT 放同一个 try 里：zip 已经打好了，上传环节任何一步失败都改下载到本地，
             // 别让备份白打了（v1.0.2 踩过：建目录先失败，兜底够不着）
-            await ensureRemoteDir(config, `${base}/backups`);
+            await ensureRemoteDir(config, `${base}/data/${handle}/backups`);
             await davFetch(config, remotePath, { method: 'PUT', body: zipBlob });
         } catch (putErr) {
             // 传不上去（常见：zip 太大，超过中间层的单次上传上限）就改下载到本地，别让备份白打了
