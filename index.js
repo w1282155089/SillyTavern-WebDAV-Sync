@@ -137,6 +137,14 @@ function stripPngExt(name) {
     return String(name || '').replace(/\.png$/i, '');
 }
 
+/** luker 2.9.0 的资源接口把结果包在 {resource, value} 信封里，老版本直接返回本体；两种都兼容。 */
+function unwrapResource(resp) {
+    if (resp && typeof resp === 'object' && typeof resp.resource === 'string' && 'value' in resp) {
+        return resp.value;
+    }
+    return resp;
+}
+
 function setStatus(text) {
     const el = document.querySelector('#webdav_status');
     if (el) {
@@ -187,11 +195,17 @@ async function davFetch(config, relPath, { method, body, headers = {}, depth } =
     try {
         response = await fetch(davUrl(config, relPath), { method, body, headers: allHeaders });
     } catch (err) {
-        // 浏览器直接拦了请求（最常见是跨域：WebDAV 服务器没回 CORS 头）
-        throw new Error(`连不上 WebDAV 服务器（${err?.message || '网络错误'}）。如果是跨域被拦，说明你的 WebDAV 服务器不允许浏览器跨域访问，需要在服务端开 CORS，或走中转服务。`);
+        // fetch 本身抛错：浏览器直接拦了请求。最常见是跨域（WebDAV 服务器没回 CORS 头，
+        // 如坚果云），也可能是地址错、网络不通，或大文件被中间层（Cloudflare 隧道单请求约 100MB）掐断。
+        throw new Error(`连不上 WebDAV 服务器（${err?.message || '网络错误'}）。先检查地址对不对；如果地址没错，可能是跨域被拦（比如坚果云不支持浏览器跨域访问，需要在服务端开 CORS 或走中转服务），也可能是文件太大被中间层拦截。`);
     }
     if (!response.ok) {
         const text = await response.text().catch(() => '');
+        if (response.status === 413) {
+            const err413 = new Error(`WebDAV ${method} ${relPath || '/'} 失败：413（文件太大，超过服务器或中间层的单次上传上限；经 Cloudflare 隧道约 100MB）`);
+            err413.status = response.status;
+            throw err413;
+        }
         const err = new Error(`WebDAV ${method} ${relPath || '/'} 失败：${response.status} ${text.slice(0, 200) || response.statusText}`);
         err.status = response.status;
         throw err;
@@ -386,6 +400,18 @@ function jsonBlob(obj) {
     return new Blob([typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2)], { type: 'application/json' });
 }
 
+/** 把 Blob 存成浏览器下载（整包备份传不上去时的退路）。 */
+function downloadBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60 * 1000);
+}
+
 /** 同步 settings.json 时，去掉本扩展自己的密码再上传；恢复时用本地的补回去。 */
 function stripWebdavPassword(settingsText) {
     try {
@@ -572,13 +598,13 @@ async function buildPresetItems() {
     for (const apiId of PRESET_API_IDS) {
         let list;
         try {
-            list = await lukerJson('GET', `/api/presets/list?apiId=${encodeURIComponent(apiId)}`);
+            list = unwrapResource(await lukerJson('GET', `/api/presets/list?apiId=${encodeURIComponent(apiId)}`));
         } catch {
             continue;
         }
         const names = Array.isArray(list?.names) ? list.names : [];
         for (const name of names) {
-            const preset = await lukerJson('GET', `/api/presets/get?apiId=${encodeURIComponent(apiId)}&name=${encodeURIComponent(name)}`);
+            const preset = unwrapResource(await lukerJson('GET', `/api/presets/get?apiId=${encodeURIComponent(apiId)}&name=${encodeURIComponent(name)}`));
             items.push({
                 remotePath: `presets/${apiId}/${name}.json`,
                 kind: 'preset',
@@ -595,7 +621,7 @@ async function buildPresetItems() {
 }
 
 async function buildLorebookItems() {
-    const list = await lukerJson('GET', '/api/worldinfo/list');
+    const list = unwrapResource(await lukerJson('GET', '/api/worldinfo/list'));
     const names = Array.isArray(list?.names) ? list.names : [];
     if (!names.length) {
         return [];
@@ -710,37 +736,48 @@ async function buildLocalInventory() {
         }
     }
     const builders = [];
+    const builderNames = [];
     if (scope.characters) {
+        builderNames.push('角色卡');
         builders.push((async () => items.push(...await buildCharacterItems()))());
     }
     if (scope.chats) {
+        builderNames.push('聊天记录');
         builders.push((async () => items.push(...await buildChatItems(characters)))());
     }
     if (scope.groups) {
+        builderNames.push('群组');
         builders.push((async () => items.push(...await buildGroupItems()))());
     }
     if (scope.settings) {
+        builderNames.push('设置');
         builders.push((async () => items.push(await buildSettingsItem()))());
     }
     if (scope.presets) {
+        builderNames.push('预设');
         builders.push((async () => items.push(...await buildPresetItems()))());
     }
     if (scope.lorebooks) {
+        builderNames.push('世界书');
         builders.push((async () => items.push(...await buildLorebookItems()))());
     }
     if (scope.backgrounds) {
+        builderNames.push('背景图');
         builders.push((async () => items.push(...await buildBackgroundItems()))());
     }
     if (scope.avatars) {
+        builderNames.push('用户头像');
         builders.push((async () => items.push(...await buildAvatarItems()))());
     }
     const results = await Promise.allSettled(builders);
-    const failed = results.filter((r) => r.status === 'rejected');
-    if (failed.length) {
-        console.warn('[webdav-sync] 部分分类清单构建失败', failed.map((r) => r.reason));
+    const failedDetails = results
+        .map((r, i) => (r.status === 'rejected' ? `${builderNames[i]}：${r.reason?.message || r.reason}` : null))
+        .filter(Boolean);
+    if (failedDetails.length) {
+        console.warn('[webdav-sync] 部分分类清单构建失败', failedDetails);
     }
     await fillBinaryFingerprints(items);
-    return { items, failedCount: failed.length };
+    return { items, failedCount: failedDetails.length, failedDetails };
 }
 
 // ---- 同步引擎 ----
@@ -886,9 +923,10 @@ async function runSync(mode) {
         const base = getRemoteDir();
         await ensureRemoteDir(config, base);
         setStatus(`正在同步（${modeName}）…`);
-        const { items, failedCount } = await buildLocalInventory();
+        const { items, failedCount, failedDetails } = await buildLocalInventory();
         if (failedCount) {
             counts.failed += failedCount;
+            errors.push(...(failedDetails || []));
         }
         const localByPath = new Map(items.map((i) => [i.remotePath, i]));
         const remoteFiles = await listRemoteRecursive(config, base);
@@ -1035,11 +1073,21 @@ async function runZipBackup() {
             throw new Error(`整包备份接口失败：${response.status} ${text.slice(0, 200) || response.statusText}`);
         }
         const zipBlob = await response.blob();
+        const sizeMB = (zipBlob.size / 1024 / 1024).toFixed(1);
         const now = new Date();
         const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
-        const remotePath = `${base}/backups/${handle}-${stamp}.zip`;
-        await davFetch(config, remotePath, { method: 'PUT', body: zipBlob });
-        const sizeMB = (zipBlob.size / 1024 / 1024).toFixed(1);
+        const fileName = `${handle}-${stamp}.zip`;
+        const remotePath = `${base}/backups/${fileName}`;
+              try {
+            await davFetch(config, remotePath, { method: 'PUT', body: zipBlob });
+        } catch (putErr) {
+            // 传不上去（常见：zip 太大，超过中间层的单次上传上限）就改下载到本地，别让备份白打了
+            downloadBlob(zipBlob, fileName);
+            const msg = `整包备份上传到网盘失败（${putErr?.message || putErr}），已改为下载到本地：${fileName}（${sizeMB} MB）。恢复时在酒馆设置里用备份恢复功能选这个 zip 导入。`;
+            setStatus(msg);
+            toastr.warning(msg, 'WebDAV 同步');
+            return;
+        }
         const msg = `整包备份完成：${remotePath}（${sizeMB} MB）。恢复时在酒馆设置里用备份恢复功能选这个 zip 导入。`;
         setStatus(msg);
         toastr.success(msg, 'WebDAV 同步');
