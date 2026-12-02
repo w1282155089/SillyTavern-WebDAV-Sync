@@ -75,7 +75,7 @@ const defaultSettings = {
     remoteDir: '', // 留空 = DEFAULT_REMOTE_DIR
     mode: 'push',
     channel: 'webdav', // 备份渠道：webdav 或 github
-        githubRepo: '', // 默认留空，用户自己填（形如 owner/repo）
+    githubRepo: '', // 默认留空，用户自己填（形如 owner/repo）
     githubBranch: 'main',
     githubToken: '', // 个人访问令牌（PAT），只存本地设置里
     githubDir: '', // 留空 = DEFAULT_GITHUB_DIR
