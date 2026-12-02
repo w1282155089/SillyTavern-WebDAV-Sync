@@ -598,16 +598,20 @@ async function buildSettingsItem() {
 
 async function buildPresetItems() {
     const items = [];
+    const handle = getCurrentUserHandle();
     for (const apiId of PRESET_API_IDS) {
         let list;
         try {
-            list = unwrapResource(await lukerJson('GET', `/api/presets/list?apiId=${encodeURIComponent(apiId)}`));
-        } catch {
+            list = unwrapResource(await lukerJson('GET', `/api/presets/list?apiId=${encodeURIComponent(apiId)}&account=${encodeURIComponent(handle)}`));
+        } catch (err) {
+            // 列表读失败不能静默吞掉，否则预设恒为 0 还查不到原因（v1.0.0–v1.0.3 踩过：
+            // 资源接口缺 ?account= 直接回 403）
+            inventoryWarnings.push(`预设（${apiId}）：列表读取失败：${err?.message || err}`);
             continue;
         }
         const names = Array.isArray(list?.names) ? list.names : [];
         for (const name of names) {
-            const preset = unwrapResource(await lukerJson('GET', `/api/presets/get?apiId=${encodeURIComponent(apiId)}&name=${encodeURIComponent(name)}`));
+            const preset = unwrapResource(await lukerJson('GET', `/api/presets/get?apiId=${encodeURIComponent(apiId)}&name=${encodeURIComponent(name)}&account=${encodeURIComponent(handle)}`));
             items.push({
                 remotePath: `presets/${apiId}/${name}.json`,
                 kind: 'preset',
@@ -624,7 +628,8 @@ async function buildPresetItems() {
 }
 
 async function buildLorebookItems() {
-    const list = unwrapResource(await lukerJson('GET', '/api/worldinfo/list'));
+    const handle = getCurrentUserHandle();
+    const list = unwrapResource(await lukerJson('GET', `/api/worldinfo/list?account=${encodeURIComponent(handle)}`));
     const names = Array.isArray(list?.names) ? list.names : [];
     if (!names.length) {
         return [];
@@ -719,8 +724,12 @@ async function fillBinaryFingerprints(items) {
     await runPool(tasks, CONCURRENCY);
 }
 
+/** 清单构建时各分类自己记的非致命失败（比如某类预设列表读失败），汇总里要让用户看到。 */
+let inventoryWarnings = [];
+
 /** 按设置里的范围，拼出本地全部待同步项。 */
 async function buildLocalInventory() {
+    inventoryWarnings = [];
     const settings = getSettings();
     const scope = settings.scope;
     const items = [];
@@ -776,6 +785,7 @@ async function buildLocalInventory() {
     const failedDetails = results
         .map((r, i) => (r.status === 'rejected' ? `${builderNames[i]}：${r.reason?.message || r.reason}` : null))
         .filter(Boolean);
+    failedDetails.push(...inventoryWarnings);
     if (failedDetails.length) {
         console.warn('[webdav-sync] 部分分类清单构建失败', failedDetails);
     }
@@ -980,7 +990,9 @@ async function runSync(mode) {
         const { items, failedCount, failedDetails } = await buildLocalInventory();
         if (failedCount) {
             counts.failed += failedCount;
-            errors.push(...(failedDetails || []));
+        }
+        if (failedDetails.length) {
+            errors.push(...failedDetails);
         }
         const localByPath = new Map(items.map((i) => [i.remotePath, i]));
         const remoteFiles = await listRemoteRecursive(config, base);
@@ -1115,7 +1127,6 @@ async function runZipBackup() {
         const config = getDavConfig();
         const base = getRemoteDir();
         const handle = getCurrentUserHandle();
-        await ensureRemoteDir(config, `${base}/backups`);
         setStatus('正在整包备份…');
         const response = await fetch('/api/users/backup', {
             method: 'POST',
@@ -1133,6 +1144,9 @@ async function runZipBackup() {
         const fileName = `${handle}-${stamp}.zip`;
         const remotePath = `${base}/backups/${fileName}`;
         try {
+            // 建目录和 PUT 放同一个 try 里：zip 已经打好了，上传环节任何一步失败都改下载到本地，
+            // 别让备份白打了（v1.0.2 踩过：建目录先失败，兜底够不着）
+            await ensureRemoteDir(config, `${base}/backups`);
             await davFetch(config, remotePath, { method: 'PUT', body: zipBlob });
         } catch (putErr) {
             // 传不上去（常见：zip 太大，超过中间层的单次上传上限）就改下载到本地，别让备份白打了
