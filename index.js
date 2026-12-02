@@ -291,7 +291,7 @@ async function ensureRemoteDir(config, relPath) {
             continue;
         }
         try {
-            await davFetch(config, current, { method: 'MKCOL' });
+            await davFetch(config, current, { method: 'MKCOL', headers: { 'Content-Type': 'application/xml; charset=utf-8' }, body: '<?xml version="1.0" encoding="utf-8"?><mkcol xmlns="DAV:"></mkcol>' });
         } catch (err) {
             if (err.status === 405) {
                 ensuredDirs.add(key);
@@ -907,6 +907,57 @@ function remoteChangedSinceManifest(remoteEntry, manifestEntry) {
     return false;
 }
 
+// ---- 同步进度提示框 ----
+// 同步进行时弹一个常驻 toastr，里面带进度条：准备清单时总数还不知道，
+// 条块来回走（不确定样式）；清单出来后按已处理/总数走确定进度。
+let syncProgressToast = null;
+
+function showSyncProgressToast(text) {
+    if (syncProgressToast) {
+        toastr.clear(syncProgressToast);
+    }
+    syncProgressToast = toastr.info(
+        `<div class="webdav-sync-progress indeterminate"><div class="webdav-sync-progress-bar"></div></div><div class="webdav-sync-progress-text">${text}</div>`,
+        'WebDAV 同步',
+        { timeOut: 0, extendedTimeOut: 0 },
+    );
+}
+
+function updateSyncProgress(done, total, text) {
+    if (!syncProgressToast) {
+        return;
+    }
+    const toast = $(syncProgressToast);
+    if (total > 0) {
+        toast.find('.webdav-sync-progress').removeClass('indeterminate');
+        toast.find('.webdav-sync-progress-bar').css('width', `${Math.round((done / total) * 100)}%`);
+    }
+    if (text !== undefined) {
+        toast.find('.webdav-sync-progress-text').text(text);
+    }
+}
+
+function hideSyncProgressToast() {
+    if (syncProgressToast) {
+        toastr.clear(syncProgressToast);
+        syncProgressToast = null;
+    }
+}
+
+/** 给一批任务包上进度计数：每完成一个就推一次进度条。 */
+function trackProgress(tasks, total, label) {
+    let done = 0;
+    updateSyncProgress(0, total, `${label}… 0/${total}`);
+    return tasks.map((task) => async () => {
+        try {
+            await task();
+        } finally {
+            done++;
+            updateSyncProgress(done, total, `${label}… ${done}/${total}`);
+        }
+    });
+}
+
 async function runSync(mode) {
     if (isSyncing) {
         toastr.warning('正在同步，等这次完成再点。', 'WebDAV 同步');
@@ -915,7 +966,7 @@ async function runSync(mode) {
     const settings = getSettings();
     const modeName = SYNC_MODES[mode] || mode;
     isSyncing = true;
-    const toast = toastr.info(`正在同步（${modeName}）…`, 'WebDAV 同步', { timeOut: 0, extendedTimeOut: 0 });
+    showSyncProgressToast(`正在准备清单（${modeName}）…`);
     const counts = { uploaded: 0, downloaded: 0, skipped: 0, conflicts: 0, failed: 0, remoteUpdated: 0 };
     const errors = [];
     try {
@@ -968,7 +1019,7 @@ async function runSync(mode) {
                     errors.push(`${item.remotePath}：${err?.message || err}`);
                 }
             });
-            await runPool(tasks, CONCURRENCY);
+            await runPool(trackProgress(tasks, items.length, `正在同步（${modeName}）`), CONCURRENCY);
         } else if (mode === 'pull' || mode === 'merge') {
             const remotePaths = Object.keys(remoteFiles).filter((p) => parseRemotePath(p) && !p.startsWith('backups/'));
             const tasks = remotePaths.map((relPath) => async () => {
@@ -999,7 +1050,7 @@ async function runSync(mode) {
                     errors.push(`${relPath}：${err?.message || err}`);
                 }
             });
-            await runPool(tasks, CONCURRENCY);
+            await runPool(trackProgress(tasks, remotePaths.length, `正在同步（${modeName}）`), CONCURRENCY);
         }
 
         settings.lastSyncAt = new Date().toISOString();
@@ -1025,7 +1076,7 @@ async function runSync(mode) {
         setStatus(msg);
         toastr.error(msg, 'WebDAV 同步');
     } finally {
-        toastr.clear(toast);
+        hideSyncProgressToast();
         isSyncing = false;
     }
 }
@@ -1056,7 +1107,7 @@ async function runZipBackup() {
         return;
     }
     isZipping = true;
-    const toast = toastr.info('正在打包上传整包备份…', 'WebDAV 同步', { timeOut: 0, extendedTimeOut: 0 });
+    showSyncProgressToast('正在打包上传整包备份…');
     try {
         const config = getDavConfig();
         const base = getRemoteDir();
@@ -1078,7 +1129,7 @@ async function runZipBackup() {
         const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
         const fileName = `${handle}-${stamp}.zip`;
         const remotePath = `${base}/backups/${fileName}`;
-              try {
+        try {
             await davFetch(config, remotePath, { method: 'PUT', body: zipBlob });
         } catch (putErr) {
             // 传不上去（常见：zip 太大，超过中间层的单次上传上限）就改下载到本地，别让备份白打了
@@ -1097,7 +1148,7 @@ async function runZipBackup() {
         setStatus(msg);
         toastr.error(msg, 'WebDAV 同步');
     } finally {
-        toastr.clear(toast);
+        hideSyncProgressToast();
         isZipping = false;
     }
 }
@@ -1169,7 +1220,7 @@ function bindSettings() {
         saveSettingsDebounced();
     });
     $('#webdav_username').on('input', function () {
-        settings.username = String($(this).val() || '').trim();
+        settings.username = String($(this).val() || '');
         saveSettingsDebounced();
     });
     $('#webdav_password').on('input', function () {
