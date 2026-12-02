@@ -1290,7 +1290,7 @@ function bindSettings() {
         settings.username = String($(this).val() || '').trim();
         saveSettingsDebounced();
     });
-    $('#webdav_password').on('input', funct;
+    $('#webdav_password').on('input', function () {
         settings.password = String($(this).val() || '');
         saveSettingsDebounced();
     });
