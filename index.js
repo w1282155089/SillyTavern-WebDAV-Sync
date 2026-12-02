@@ -1220,7 +1220,7 @@ function bindSettings() {
         saveSettingsDebounced();
     });
     $('#webdav_username').on('input', function () {
-        settings.username = String($(this).val() || '');
+        settings.username = String($(this).val() || '').trim();
         saveSettingsDebounced();
     });
     $('#webdav_password').on('input', function () {
