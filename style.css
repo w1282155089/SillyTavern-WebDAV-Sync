@@ -9,3 +9,37 @@
     white-space: pre-wrap;
     word-break: break-word;
 }
+
+/* 同步进度条（放在 toastr 提示框里） */
+.webdav-sync-progress {
+    margin-top: 8px;
+    height: 8px;
+    border-radius: 4px;
+    background: rgba(128, 128, 128, 0.35);
+    overflow: hidden;
+}
+
+.webdav-sync-progress-bar {
+    height: 100%;
+    width: 0%;
+    border-radius: 4px;
+    background: #4caf50;
+    transition: width 0.2s ease;
+}
+
+.webdav-sync-progress-text {
+    margin-top: 4px;
+    font-size: 12px;
+    opacity: 0.85;
+}
+
+/* 总数还不知道时（准备清单、整包打包中）：条块来回走 */
+.webdav-sync-progress.indeterminate .webdav-sync-progress-bar {
+    width: 40% !important;
+    animation: webdav-progress-slide 1.2s ease-in-out infinite alternate;
+}
+
+@keyframes webdav-progress-slide {
+    from { margin-left: 0; }
+    to { margin-left: 60%; }
+}
