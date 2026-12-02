@@ -75,3 +75,6 @@ SillyTavern-WebDAV-Sync/
   回 CORS 头。坚果云不支持 CORS，浏览器直连会被拦（测试连接会报跨域错误）；
   这种情况需要给网盘套一层反向代理（自己搭个带 CORS 头的代理，或用支持 CORS
   的网盘，如自建的 OpenList / Alist / Nextcloud 并配好 CORS）。
+- 整包备份的 zip 如果很大（沙盒数据约 172MB），经 Cloudflare 隧道上传会被拦
+  （单请求约 100MB 上限，curl 实测 172MB 直接回 413），这时扩展会改为下载
+  zip 到本地；直接连网盘（不走隧道）一般不受这个限。
