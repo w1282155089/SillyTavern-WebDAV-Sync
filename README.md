@@ -26,21 +26,37 @@
 聊天记录（含群聊）、角色卡、预设（OpenAI / instruct / context / sysprompt 等）、
 设置（settings.json）、世界书、背景图、用户头像、群组。
 
-网盘上的目录结构按分类镜像：
+网盘上的目录结构按酒馆服务端目录树镜像（`data/<账号>/…`，账号是当前登录的账号）：
 
 ```
 SillyTavern-WebDAV-Sync/
-  characters/<头像>.png
-  chats/<角色>/<文件>.jsonl
-  groupChats/<群聊id>.jsonl
-  groups/<id>.json
-  settings/settings.json
-  presets/<apiId>/<名>.json
-  lorebooks/<名>.json
-  backgrounds/<文件>
-  avatars/<文件>
-  backups/<账号>-<时间戳>.zip
+  data/
+    w1282155089/
+      characters/<头像>.png
+      chats/<角色>/<文件>.jsonl
+      group chats/<群聊id>.jsonl
+      groups/<id>.json
+      settings.json
+      OpenAI Settings/<名>.json
+      worlds/<名>.json
+      backgrounds/<文件>
+      User Avatars/<文件>
+      backups/<账号>-<时间戳>.zip
 ```
+
+预设按磁盘上的文件夹名放（OpenAI 预设在 `OpenAI Settings/`，Kobold 在
+`KoboldAI Settings/`，以此类推）；世界书在 `worlds/`，群聊在 `group chats/`，
+头像在 `User Avatars/`，都和服务端磁盘上的名字一致。
+
+同步不了的部分（浏览器扩展只能通过接口取当前账号自己的数据）：
+- `config.yaml`、`README.md`、`data/_cache`、`data/_css`、`data/_errors`、
+  `data/_storage`、`data/_uploads`、`data/heartbeat.json`：没有接口能从浏览器读到。
+- `data/cookie-secret.txt`：会话签名密钥，绝对不能备份出去。
+- `data/default-user/`：别的账号的数据，接口会拦（403），只能用那个账号登录再同步。
+
+迁移注意（v1.2.0 起）：v1.1.0 以前的备份在老路径（`characters/`、`chats/`……）下，
+新版第一次同步会把全部文件按新路径重新传一遍，老路径的文件留在网盘上不动
+（删除不同步，也不会自动清理）；老备份仍能用拉取/合并模式拉回来（扩展还认得老路径）。
 
 同步状态（上次同步时每个文件的指纹）存在扩展设置里，下次同步时拿来判断哪边变了。
 同步进行时会弹出带进度条的提示框：准备清单时条块来回走，清单出来后按已处理/总数推进；
@@ -49,7 +65,7 @@ SillyTavern-WebDAV-Sync/
 ## 整包备份按钮
 
 点「整包备份到网盘」（魔法棒菜单里也有），调酒馆自带的整包备份接口：
-服务端把所选分类打成一个 zip，扩展直接把 zip 传到网盘的 `backups/` 目录。
+服务端把所选分类打成一个 zip，扩展直接把 zip 传到网盘的 `data/<账号>/backups/` 目录。
 默认包含设置、角色、聊天、世界书、预设、素材、扩展，**不含 secrets.json**；
 勾选设置里的选项才会把 secrets.json（内含各渠道 API 密钥）也打进去。
 
