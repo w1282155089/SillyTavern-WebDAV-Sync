@@ -5,7 +5,26 @@
             <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content">
-            <p class="notes">把酒馆数据同步到 WebDAV 网盘（坚果云、Nextcloud、OpenList 等都行）。默认逐文件同步：聊天、角色卡、预设、设置、世界书、背景、头像、群组。三种模式：本地上传覆盖云端 / 云端覆盖本地 / 拉取云端合并到本地（只补本地没有的）。另外有个整包备份按钮，调酒馆自带的整包备份接口把全部数据打成一个 zip 传上去。</p>
+            <p class="notes">把酒馆数据同步到 WebDAV 网盘（坚果云、Nextcloud、OpenList 等都行）或 GitHub 仓库。默认逐文件同步：聊天、角色卡、预设、设置、世界书、背景、头像、群组。三种模式：本地上传覆盖云端 / 云端覆盖本地 / 拉取云端合并到本地（只补本地没有的）。另外有个整包备份按钮，调酒馆自带的整包备份接口把全部数据打成一个 zip 传上去（目前只走 WebDAV 渠道）。</p>
+            <label for="webdav_channel">备份渠道</label>
+            <select id="webdav_channel" class="text_pole">
+                <option value="webdav">WebDAV 网盘</option>
+                <option value="github">GitHub 仓库</option>
+            </select>
+            <div id="webdav_github_settings">
+                <p class="notes">GitHub 渠道：逐文件同步到指定仓库的指定目录，每次同步打一个 commit。仓库里只放备份文件，不动仓库其他内容。令牌只保存在酒馆设置里，同步 settings.json 时会被去掉再上传（恢复时用本地的补回去）。</p>
+                <label for="webdav_github_repo">仓库</label>
+                <input id="webdav_github_repo" class="text_pole" type="text" placeholder="例如 w1282155089/sillytavern-backup" />
+                <label for="webdav_github_branch">分支</label>
+                <input id="webdav_github_branch" class="text_pole" type="text" placeholder="默认 main" />
+                <label for="webdav_github_token">个人访问令牌（PAT）</label>
+                <input id="webdav_github_token" class="text_pole" type="password" autocomplete="off" />
+                <p class="notes">在 GitHub → Settings → Developer settings → Personal access tokens 里建一个 classic 令牌，勾上 repo 权限；也可以用 fine-grained 令牌（给这个仓库 Contents 读写权限）。令牌不要发给任何人，只填在这里。</p>
+                <label for="webdav_github_dir">仓库内目录</label>
+                <input id="webdav_github_dir" class="text_pole" type="text" placeholder="留空默认 SillyTavern-Backup" />
+                <p class="notes">注意：GitHub 单个仓库建议 1GB 以内。备份里背景图、角色图是大文件，仓库会慢慢变大；如果以后仓库太大，可以在 GitHub 网页上删旧 commit 或换新仓库。</p>
+            </div>
+            <div id="webdav_webdav_settings">
             <label for="webdav_server_url">WebDAV 地址</label>
             <input id="webdav_server_url" class="text_pole" type="text" placeholder="例如 https://dav.jianguoyun.com/dav" />
             <label for="webdav_username">用户名</label>
@@ -15,6 +34,7 @@
             <p class="notes">账号密码只保存在酒馆设置里，不会发给除你的 WebDAV 服务器以外的任何地方。同步 settings.json 时，本扩展自己的密码字段会被去掉再上传（恢复时用本地的补回去）。</p>
             <label for="webdav_remote_dir">网盘目录</label>
             <input id="webdav_remote_dir" class="text_pole" type="text" placeholder="留空默认 SillyTavern-WebDAV-Sync" />
+            </div>
             <label for="webdav_mode">同步模式</label>
             <select id="webdav_mode" class="text_pole">
                 <option value="push">本地上传覆盖云端（备份）</option>
@@ -70,6 +90,7 @@
                 <input id="webdav_include_secrets_zip" type="checkbox" />
                 <span>整包备份时包含 secrets.json（内含各渠道 API 密钥，默认不含）</span>
             </label>
+            <p class="notes">整包备份目前只走 WebDAV 渠道（GitHub 渠道只做逐文件同步）。</p>
             <div class="webdav-sync-buttons">
                 <input id="webdav_btn_test" class="menu_button" type="button" value="测试连接" />
                 <input id="webdav_btn_sync" class="menu_button" type="button" value="立即同步" />
