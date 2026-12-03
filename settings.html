@@ -41,7 +41,7 @@
                 <option value="pull">云端覆盖本地（恢复）</option>
                 <option value="merge">拉取云端合并到本地（只补没有的）</option>
             </select>
-            <p class="notes">三个模式的区别：上传模式只往网盘传，不动本地；覆盖模式从网盘下载，同名文件直接覆盖本地；合并模式也从网盘下载，但本地已有的文件不动，只把网盘上有、本地没有的补回来。删除不同步，任何一边删了文件都不会删另一边的。下面两个勾选可以把上传/下载单独改成合并：勾上后只传/只下对方没有的文件，已有的不覆盖。</p>
+            <p class="notes">三个模式的区别：上传模式只往网盘传，不动本地；覆盖模式从网盘下载，同名文件直接覆盖本地；合并模式也从网盘下载，但本地已有的文件不动，只把网盘上有、本地没有的补回来。下面两个合并勾选后面还有一个同步删除勾选：本地删了文件，同步时云端也删；云端删了文件，同步时本地也删，只针对曾经同步过的文件；合并模式下不删。下面两个勾选可以把上传/下载单独改成合并：勾上后只传/只下对方没有的文件，已有的不覆盖。</p>
             <label class="checkbox_label" for="webdav_push_merge">
                 <input id="webdav_push_merge" type="checkbox" />
                 <span>上传时只传云端没有的文件（合并，不覆盖云端已有文件）</span>
@@ -50,7 +50,11 @@
                 <input id="webdav_pull_merge" type="checkbox" />
                 <span>下载时只下载本地没有的文件（合并，不覆盖本地已有文件）</span>
             </label>
-            <label>同步内容</label>
+            <label class="checkbox_label" for="webdav_sync_deletes">
+    <input id="webdav_sync_deletes" type="checkbox" />
+    <span>同步删除：本地删了文件，同步时云端也删；云端删了文件，同步时本地也删（只针对曾经同步过的文件；合并模式下不删）</span>
+</label>
+<label>同步内容</label>
             <label class="checkbox_label" for="webdav_scope_chats">
                 <input id="webdav_scope_chats" type="checkbox" />
                 <span>聊天记录（含群聊）</span>
