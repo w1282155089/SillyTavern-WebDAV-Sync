@@ -1546,7 +1546,7 @@ async function runSync(mode) {
           counts.deleted++;
         });
         await runPool(trackProgress(deleteTasks, pushDeletes.length, `正在删除云端文件（${modeName}）`), CONCURRENCY);
-      }) {
+      }
         } else if (mode === 'pull' || mode === 'merge') {
             const remotePaths = Object.keys(remoteFiles).filter((p) => parseRemotePath(p) && !p.split('/').includes('backups'));
             const tasks = remotePaths.map((relPath) => async () => {
