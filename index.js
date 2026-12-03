@@ -74,6 +74,8 @@ const defaultSettings = {
     password: '',
     remoteDir: '', // 留空 = DEFAULT_REMOTE_DIR
     mode: 'push',
+    pushMerge: false, // 上传时只传云端没有的（合并，不覆盖云端已有文件）
+    pullMerge: false, // 下载时只下载本地没有的文件（合并，不覆盖本地已有文件）
     channel: 'webdav', // 备份渠道：webdav 或 github
     githubRepo: '', // 默认留空，用户自己填（形如 owner/repo）
     githubBranch: 'main',
@@ -1331,7 +1333,9 @@ async function runSync(mode) {
         return;
     }
     const settings = getSettings();
-    const modeName = SYNC_MODES[mode] || mode;
+    let modeName = SYNC_MODES[mode] || mode;
+    if (mode === 'push' && settings.pushMerge) modeName = '本地上传合并到云端';
+    if (mode === 'pull' && settings.pullMerge) modeName = '拉取云端合并到本地';
     isSyncing = true;
     ensuredDirs.clear(); // 每轮重建一次目录缓存：网盘上删了目录、上一轮的缓存会以为还在，直接跳过 MKCOL 全是 409
     showSyncProgressToast(`正在准备清单（${modeName}）…`);
@@ -1382,6 +1386,10 @@ async function runSync(mode) {
                 const manifestEntry = manifest[item.remotePath];
                 const localChanged = !manifestEntry || manifestEntry.fp !== item.fingerprint;
                 const remoteChanged = isGithub ? githubRemoteChanged(remoteEntry, manifestEntry) : remoteChangedSinceManifest(remoteEntry, manifestEntry);
+                if (settings.pushMerge && remoteEntry) {
+                    counts.skipped++;
+                    return; // 合并上传：云端已有的不覆盖
+                }
                 if (remoteEntry && !localChanged && !remoteChanged) {
                     counts.skipped++;
                     return;
@@ -1439,10 +1447,10 @@ async function runSync(mode) {
                 const manifestEntry = manifest[relPath];
                 const remoteEntry = remoteFiles[relPath];
                 const localItem = localByPath.get(relPath);
-                if (mode === 'merge') {
+                if (mode === 'merge' || settings.pullMerge) {
                     if (localItem) {
                         counts.skipped++;
-                        return; // 合并模式：本地已有的不动
+                        return; // 合并（模式或勾选）：本地已有的不动
                     }
                 } else if (localItem && !(isGithub ? githubRemoteChanged(remoteEntry, manifestEntry) : remoteChangedSinceManifest(remoteEntry, manifestEntry))) {
                     counts.skipped++;
@@ -1629,6 +1637,8 @@ function bindSettings() {
     $('#webdav_github_dir').val(settings.githubDir);
     updateChannelVisibility();
     $('#webdav_mode').val(settings.mode);
+    $('#webdav_push_merge').prop('checked', !!settings.pushMerge);
+    $('#webdav_pull_merge').prop('checked', !!settings.pullMerge);
     $('#webdav_scope_chats').prop('checked', !!settings.scope.chats);
     $('#webdav_scope_characters').prop('checked', !!settings.scope.characters);
     $('#webdav_scope_presets').prop('checked', !!settings.scope.presets);
@@ -1683,6 +1693,14 @@ function bindSettings() {
     });
     $('#webdav_mode').on('change', function () {
         settings.mode = String($(this).val());
+        saveSettingsDebounced();
+    });
+    $('#webdav_push_merge').on('change', function () {
+        settings.pushMerge = !!$(this).prop('checked');
+        saveSettingsDebounced();
+    });
+    $('#webdav_pull_merge').on('change', function () {
+        settings.pullMerge = !!$(this).prop('checked');
         saveSettingsDebounced();
     });
     const scopeIds = {
