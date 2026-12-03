@@ -75,7 +75,8 @@ const defaultSettings = {
     remoteDir: '', // 留空 = DEFAULT_REMOTE_DIR
     mode: 'push',
     pushMerge: false, // 上传时只传云端没有的（合并，不覆盖云端已有文件）
-    pullMerge: false, // 下载时只下载本地没有的文件（合并，不覆盖本地已有文件）
+    pullMerge: false,
+    syncDeletes: true, // 同步删除：本地删了文件，上传时云端也删；云端删了文件，拉取时本地也删（只针对曾经同步过的文件；合并模式下不删）
     channel: 'webdav', // 备份渠道：webdav 或 github
     githubRepo: '', // 默认留空，用户自己填（形如 owner/repo）
     githubBranch: 'main',
@@ -575,13 +576,20 @@ async function githubUploadBlob(config, blob) {
 }
 
 /** 把一批已上传的 blob 一次性打成一个 commit 并推到分支上。 */
-async function githubCommitFiles(config, base, ghBase, uploads, modeName) {
-    const treeEntries = uploads.map((u) => ({ path: `${base}/${u.remotePath}`, mode: '100644', type: 'blob', sha: u.sha }));
+async function githubCommitFiles(config, base, ghBase, uploads, modeName, deletes = []) {
+    const treeEntries = [
+    ...uploads.map((u) => ({ path: `${base}/${u.remotePath}`, mode: '100644', type: 'blob', sha: u.sha })),
+    ...deletes.map((remotePath) => ({ path: `${base}/${remotePath}`, mode: '100644', type: 'blob', sha: null })),
+  ];
     const treeBody = ghBase.treeSha ? { base_tree: ghBase.treeSha, tree: treeEntries } : { tree: treeEntries };
     const tree = await githubFetch(config, `/repos/${config.owner}/${config.repo}/git/trees`, { method: 'POST', body: treeBody });
-    const commitBody = ghBase.refSha
-        ? { message: `SillyTavern 备份同步（${modeName}）：上传 ${uploads.length} 个文件`, tree: tree.sha, parents: [ghBase.refSha] }
-        : { message: `SillyTavern 备份同步（${modeName}）：上传 ${uploads.length} 个文件`, tree: tree.sha, parents: [] };
+    const messageParts = [];
+  if (uploads.length) messageParts.push(`上传 ${uploads.length} 个文件`);
+  if (deletes.length) messageParts.push(`删除 ${deletes.length} 个文件`);
+  const commitMessage = `SillyTavern 备份同步（${modeName}）：${messageParts.join('、') || '无变化'}`;
+  const commitBody = ghBase.refSha
+        ? { message: commitMessage, tree: tree.sha, parents: [ghBase.refSha] }
+        : { message: commitMessage, tree: tree.sha, parents: [] };
     const commit = await githubFetch(config, `/repos/${config.owner}/${config.repo}/git/commits`, { method: 'POST', body: commitBody });
     if (ghBase.refSha) {
         await githubFetch(config, `/repos/${config.owner}/${config.repo}/git/refs/heads/${encodeURIComponent(config.branch)}`, { method: 'PATCH', body: { sha: commit.sha, force: false } });
@@ -1327,6 +1335,80 @@ function trackProgress(tasks, total, label) {
     });
 }
 
+// ---- 同步删除 ----
+// 只删曾经同步过的文件（manifest 里有记录）：本地 / 远程清单里没有了，
+// 说明那一边删了文件，同步时另一边也删掉。settings.json 永远不删，
+// backups/ 下的整包备份也不删，合并模式下不删。
+// 清单不完整（本地清单构建失败 / 远程清单有警告）或清单为空时不删，
+// 避免一次读取失败把另一边的文件全删光。
+// push：本地删了 → 云端删；pull：云端删了 → 本地删。
+// 删除只看 manifest，不看本地 / 远程清单本身。
+function deletionCandidates(manifest, presentPaths) {
+  const prefix = `${userDataPrefix()}/`;
+  return Object.keys(manifest).filter((relPath) => {
+    if (!relPath.startsWith(prefix)) return false;
+    if (relPath === `${userDataPrefix()}/settings.json`) return false;
+    if (relPath.split('/').includes('backups')) return false;
+    if (!parseRemotePath(relPath)) return false;
+    return !presentPaths.has(relPath);
+  });
+}
+
+async function deleteLocalFile(relPath) {
+  const parsed = parseRemotePath(relPath);
+  if (!parsed || parsed.kind === 'setting') {
+    return;
+  }
+  let path;
+  let body;
+  switch (parsed.kind) {
+    case 'character':
+      path = '/api/characters/delete';
+      body = { avatar_url: parsed.avatar };
+      break;
+    case 'chat':
+      path = '/api/chats/delete';
+      body = { avatar_url: parsed.charDir, chatfile: parsed.fileName };
+      break;
+    case 'groupChat':
+      path = '/api/chats/group/delete';
+      body = { id: parsed.id };
+      break;
+    case 'group':
+      path = '/api/groups/delete';
+      body = { id: stripJsonExt(parsed.id) };
+      break;
+    case 'preset':
+      path = '/api/presets/delete';
+      body = { apiId: parsed.apiId, name: parsed.name };
+      break;
+    case 'lorebook':
+      path = '/api/worldinfo/delete';
+      body = { name: parsed.name };
+      break;
+    case 'background':
+      path = '/api/backgrounds/delete';
+      body = { bg: parsed.filename };
+      break;
+    case 'avatar':
+      path = '/api/avatars/delete';
+      body = { avatar: parsed.filename };
+      break;
+    default:
+      return;
+  }
+  const response = await fetch(path, {
+    method: 'POST',
+    headers: getRequestHeaders(),
+    body: JSON.stringify(body),
+  });
+  if (response.status === 404 || response.status === 400) {
+    return; // 已经删了，不算错
+  }
+  if (!response.ok) {
+    throw new Error(`本地删除失败：${response.status}`);
+  }
+}
 async function runSync(mode) {
     if (isSyncing) {
         toastr.warning('正在同步，等这次完成再点。', 'WebDAV 同步');
@@ -1339,7 +1421,7 @@ async function runSync(mode) {
     isSyncing = true;
     ensuredDirs.clear(); // 每轮重建一次目录缓存：网盘上删了目录、上一轮的缓存会以为还在，直接跳过 MKCOL 全是 409
     showSyncProgressToast(`正在准备清单（${modeName}）…`);
-    const counts = { uploaded: 0, downloaded: 0, skipped: 0, conflicts: 0, failed: 0, remoteUpdated: 0 };
+    const counts = { uploaded: 0, downloaded: 0, skipped: 0, conflicts: 0, failed: 0, 
     const errors = [];
     const warnings = [];
     try {
@@ -1426,21 +1508,45 @@ async function runSync(mode) {
                 }
             });
             await runPool(trackProgress(tasks, items.length, `正在同步（${modeName}）`), CONCURRENCY);
-            if (isGithub && ghUploads.length) {
+            let pushDeletes = [];
+          if (settings.syncDeletes && !settings.pushMerge && !failedDetails.length && items.length) {
+    pushDeletes = deletionCandidates(manifest, localByPath);
+  }
+  if (isGithub && (ghUploads.length || pushDeletes.length)) {
                 // GitHub 渠道：blob 都传完了，一次性打一个 commit 推上去；commit 成功才记 manifest
                 try {
-                    const commitSha = await githubCommitFiles(config, base, ghBase, ghUploads, modeName);
+                    const commitSha = await githubCommitFiles(config, base, ghBase, ghUploads, modeName, pushDeletes);
                     const now = Date.now();
                     for (const u of ghUploads) {
                         manifest[u.remotePath] = { fp: u.fp, size: u.size, mtime: now, sha: u.sha };
                     }
-                    counts.uploaded += ghUploads.length;
-                    console.log('[webdav-sync] GitHub 同步 commit', commitSha);
+                    for (const relPath of pushDeletes) {
+        delete manifest[relPath];
+      }
+      counts.uploaded += ghUploads.length;
+                    counts.deleted += pushDeletes.length;
+        console.log('[webdav-sync] GitHub 同步 commit', commitSha);
                 } catch (err) {
-                    counts.failed += ghUploads.length;
-                    errors.push(`GitHub 提交失败：${err?.message || err}（${ghUploads.length} 个文件的 blob 已上传但没提交，下次同步会重试）`);
+                    counts.failed += ghUploads.length + pushDeletes.length;
+                    errors.push(`GitHub 提交失败：${err?.message || err}（${ghUploads.length + pushDeletes.length} 个文件的 blob 已上传但没提交，下次同步会重试）`);
                 }
+            } else if (!isGithub && pushDeletes.length) {
+        showSyncProgressToast(`正在删除云端文件（${modeName}）…`);
+        const deleteTasks = pushDeletes.map((relPath) => async () => {
+          try {
+            await davFetch(config, `${base}/${relPath}`, { method: 'DELETE' });
+          } catch (err) {
+            if (err?.status !== 404) {
+              counts.failed++;
+              errors.push(`${relPath}：${err?.message || err}`);
+              return;
             }
+          }
+          delete manifest[relPath];
+          counts.deleted++;
+        });
+        await runPool(trackProgress(deleteTasks, pushDeletes.length, `正在删除云端文件（${modeName}）`), CONCURRENCY);
+      }) {
         } else if (mode === 'pull' || mode === 'merge') {
             const remotePaths = Object.keys(remoteFiles).filter((p) => parseRemotePath(p) && !p.split('/').includes('backups'));
             const tasks = remotePaths.map((relPath) => async () => {
@@ -1474,12 +1580,31 @@ async function runSync(mode) {
                 }
             });
             await runPool(trackProgress(tasks, remotePaths.length, `正在同步（${modeName}）`), CONCURRENCY);
+      let pullDeletes = [];
+      if (settings.syncDeletes && mode !== 'merge' && !settings.pullMerge && !remoteWarnings.length && remotePaths.length) {
+        pullDeletes = deletionCandidates(manifest, new Set(Object.keys(remoteFiles)));
+      }
+      if (pullDeletes.length) {
+        showSyncProgressToast(`正在删除本地文件（${modeName}）…`);
+        const deleteTasks = pullDeletes.map((relPath) => async () => {
+          try {
+            await deleteLocalFile(relPath);
+            delete manifest[relPath];
+            counts.deleted++;
+          } catch (err) {
+            counts.failed++;
+            errors.push(`${relPath}：${err?.message || err}`);
+          }
+        });
+        await runPool(trackProgress(deleteTasks, pullDeletes.length, `正在删除本地文件（${modeName}）`), 4);
+      }
         }
 
         settings.lastSyncAt = new Date().toISOString();
         const parts = [`${modeName}完成`];
         if (counts.uploaded) parts.push(`上传 ${counts.uploaded} 个`);
         if (counts.downloaded) parts.push(`下载 ${counts.downloaded} 个`);
+      if (counts.deleted) parts.push(`删除 ${counts.deleted} 个`);
         if (counts.skipped) parts.push(`跳过 ${counts.skipped} 个`);
         if (counts.conflicts) parts.push(`冲突 ${counts.conflicts} 个（按模式本地赢，已覆盖）`);
         if (counts.remoteUpdated) parts.push(`云端有更新 ${counts.remoteUpdated} 个（上传模式未下载）`);
@@ -1639,6 +1764,7 @@ function bindSettings() {
     $('#webdav_mode').val(settings.mode);
     $('#webdav_push_merge').prop('checked', !!settings.pushMerge);
     $('#webdav_pull_merge').prop('checked', !!settings.pullMerge);
+    $('#webdav_sync_deletes').prop('checked', !!settings.syncDeletes);
     $('#webdav_scope_chats').prop('checked', !!settings.scope.chats);
     $('#webdav_scope_characters').prop('checked', !!settings.scope.characters);
     $('#webdav_scope_presets').prop('checked', !!settings.scope.presets);
@@ -1702,6 +1828,10 @@ function bindSettings() {
     $('#webdav_pull_merge').on('change', function () {
         settings.pullMerge = !!$(this).prop('checked');
         saveSettingsDebounced();
+    });
+    $('#webdav_sync_deletes').on('change', function () {
+      settings.syncDeletes = !!$(this).prop('checked');
+      saveSettingsDebounced();
     });
     const scopeIds = {
         chats: '#webdav_scope_chats',
