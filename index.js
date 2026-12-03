@@ -5,7 +5,7 @@
 //   push  本地上传覆盖云端（备份）：只往网盘传，不动本地
 //   pull  云端覆盖本地（恢复）：从网盘下载，同名文件直接覆盖本地
 //   merge 拉取云端合并到本地：只把网盘上有、本地没有的补回来，本地已有的不动
-// 删除不同步，任何一边删了文件都不会删另一边的。
+// 删除同步（v1.4.0 起）：本地删了文件，上传时云端也删；云端删了文件，拉取时本地也删（只针对曾经同步过的文件；合并模式下不删）。
 // 另外有个整包备份：调酒馆自带的 POST /api/users/backup，服务端把全部数据
 // 打成 zip，扩展直接把 zip 传到网盘（默认不含 secrets.json）。
 // 远程目录结构与酒馆服务端目录树一致：data/<账号>/characters、chats、worlds…
@@ -1421,7 +1421,7 @@ async function runSync(mode) {
     isSyncing = true;
     ensuredDirs.clear(); // 每轮重建一次目录缓存：网盘上删了目录、上一轮的缓存会以为还在，直接跳过 MKCOL 全是 409
     showSyncProgressToast(`正在准备清单（${modeName}）…`);
-    const counts = { uploaded: 0, downloaded: 0, skipped: 0, conflicts: 0, failed: 0, 
+    const counts = { uploaded: 0, downloaded: 0, skipped: 0, conflicts: 0, failed: 0, remoteUpdated: 0, deleted: 0 };
     const errors = [];
     const warnings = [];
     try {
