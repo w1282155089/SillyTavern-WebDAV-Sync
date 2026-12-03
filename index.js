@@ -1255,14 +1255,14 @@ function remoteChangedSinceManifest(remoteEntry, manifestEntry) {
 // 注意：酒馆的 toastr 默认会转义 HTML（slash-commands.js 注释：toastr is set up by
 // default to escape HTML），往 toastr 里塞 <div> 只会原样显示成代码——
 // v1.0.2–v1.0.4 的进度条就是这么“消失”的。所以进度条不用 toastr，
-// 直接在页面底部挂一个 fixed 悬浮条（全内联样式，不依赖 style.css 是否加载到）。
+// 直接在页面顶部挂一个 fixed 悬浮条（全内联样式，不依赖 style.css 是否加载到）。
 let syncProgressEl = null;
 
 function showSyncProgressToast(text) {
     hideSyncProgressToast();
     const el = document.createElement('div');
     el.id = 'webdav-sync-progress-overlay';
-    el.style.cssText = 'position:fixed;left:12px;right:12px;bottom:12px;z-index:99999;background:rgba(20,20,20,0.92);color:#fff;border:1px solid #555;border-radius:8px;padding:10px 12px;font-size:14px;box-shadow:0 2px 12px rgba(0,0,0,0.5);';
+    el.style.cssText = 'position:fixed;left:12px;right:12px;top:12px;z-index:99999;background:rgba(20,20,20,0.92);color:#fff;border:1px solid #555;border-radius:8px;padding:10px 12px;font-size:14px;box-shadow:0 2px 12px rgba(0,0,0,0.5);';
     const barWrap = document.createElement('div');
     barWrap.className = 'webdav-sync-progress indeterminate';
     barWrap.style.cssText = 'height:8px;background:rgba(255,255,255,0.2);border-radius:4px;overflow:hidden;';
