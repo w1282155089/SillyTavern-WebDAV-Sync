@@ -504,8 +504,9 @@ async function githubGetBase(config) {
     try {
         ref = await githubFetch(config, `/repos/${config.owner}/${config.repo}/git/ref/heads/${encodeURIComponent(config.branch)}`);
     } catch (err) {
-        if (err.status === 404) {
-            // 分支不存在：先确认仓库本身在不在
+        if (err.status === 404 || err.status === 409) {
+            // 分支不存在（404）或仓库还是空的、没有任何 commit（409 Git Repository is empty）：
+            // 先确认仓库本身在不在
             await githubFetch(config, `/repos/${config.owner}/${config.repo}`);
             return { refSha: null, treeSha: null }; // 空仓库，首次 push 会建分支
         }
