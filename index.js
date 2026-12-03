@@ -763,7 +763,7 @@ async function buildCharacterItems() {
             },
             applyData: async (blob) => {
                 const form = new FormData();
-                form.append('file', blob, avatar);
+                form.append('avatar', blob, avatar);
                 form.append('file_type', 'png');
                 form.append('preserved_name', stripPngExt(avatar));
                 await lukerForm('/api/characters/import', form);
@@ -962,7 +962,7 @@ async function buildBackgroundItems() {
             },
             applyData: async (blob) => {
                 const form = new FormData();
-                form.append('file', blob, filename);
+                form.append('avatar', blob, filename);
                 await lukerForm('/api/backgrounds/upload', form);
             },
         };
@@ -988,7 +988,7 @@ async function buildAvatarItems() {
         },
         applyData: async (blob) => {
             const form = new FormData();
-            form.append('file', blob, filename);
+            form.append('avatar', blob, filename);
             form.append('overwrite_name', filename);
             await lukerForm('/api/avatars/upload', form);
         },
@@ -1172,7 +1172,7 @@ async function applyRemoteFile(relPath, blob) {
     }
     if (parsed.kind === 'character') {
         const form = new FormData();
-        form.append('file', blob, parsed.avatar);
+        form.append('avatar', blob, parsed.avatar);
         form.append('file_type', 'png');
         form.append('preserved_name', stripPngExt(parsed.avatar));
         await lukerForm('/api/characters/import', form);
@@ -1217,13 +1217,13 @@ async function applyRemoteFile(relPath, blob) {
     }
     if (parsed.kind === 'background') {
         const form = new FormData();
-        form.append('file', blob, parsed.filename);
+        form.append('avatar', blob, parsed.filename);
         await lukerForm('/api/backgrounds/upload', form);
         return;
     }
     if (parsed.kind === 'avatar') {
         const form = new FormData();
-        form.append('file', blob, parsed.filename);
+        form.append('avatar', blob, parsed.filename);
         form.append('overwrite_name', parsed.filename);
         await lukerForm('/api/avatars/upload', form);
         return;
