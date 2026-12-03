@@ -516,6 +516,17 @@ async function githubGetBase(config) {
     return { refSha: ref.object.sha, treeSha: commit.tree.sha };
 }
 
+
+async function githubSeedEmptyRepo(config) {
+    const text = '# SillyTavern 备份\n\n本仓库由 SillyTavern「WebDAV 同步」扩展自动维护，备份数据在 data/<账号>/ 目录下。\n请勿手动修改 data/ 下的文件，以免与同步冲突。\n';
+    const content = btoa(unescape(encodeURIComponent(text)));
+    await githubFetch(config, `/repos/${config.owner}/${config.repo}/contents/README.md`, {
+        method: 'PUT',
+        body: { message: '初始化备份仓库', content, branch: config.branch },
+    });
+}
+
+
 /** 列出仓库里 base 目录下的全部文件：{files: {relPath -> {sha, size}}, warnings: []}。 */
 async function githubListFiles(config, treeSha, base) {
     if (!treeSha) {
@@ -1463,6 +1474,13 @@ async function runSync(mode) {
         const manifest = isGithub ? settings.githubManifest : settings.manifest;
 
         if (mode === 'push') {
+
+            if (isGithub && !ghBase.refSha && items.length) {
+                // 空仓库：先建首个 commit，否则建 blob 会 409（Git Repository is empty）
+                await githubSeedEmptyRepo(config);
+                ghBase = await githubGetBase(config);
+            }
+
             const ghUploads = []; // GitHub 渠道：先攒 blob，最后一次性打一个 commit
             const tasks = items.map((item) => async () => {
                 const remoteEntry = remoteFiles[item.remotePath];
