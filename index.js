@@ -1,4 +1,4 @@
-// WebDAV 同步 — 独立扩展（third-party/webdav-sync）
+// 云端同步 — 独立扩展（third-party/webdav-sync）
 // 把酒馆数据双向同步到 WebDAV 网盘（坚果云 / Nextcloud / OpenList 等）或 GitHub 仓库。
 // 备份渠道在设置里选：WebDAV 或 GitHub，两种渠道都是逐文件同步、三模式共用同一套逻辑。
 // 默认逐文件同步，三种模式：
@@ -518,7 +518,7 @@ async function githubGetBase(config) {
 
 
 async function githubSeedEmptyRepo(config) {
-    const text = '# SillyTavern 备份\n\n本仓库由 SillyTavern「WebDAV 同步」扩展自动维护，备份数据在 data/<账号>/ 目录下。\n请勿手动修改 data/ 下的文件，以免与同步冲突。\n';
+    const text = '# SillyTavern 备份\n\n本仓库由 SillyTavern「云端同步」扩展自动维护，备份数据在 data/<账号>/ 目录下。\n请勿手动修改 data/ 下的文件，以免与同步冲突。\n';
     const content = btoa(unescape(encodeURIComponent(text)));
     await githubFetch(config, `/repos/${config.owner}/${config.repo}/contents/README.md`, {
         method: 'PUT',
@@ -1423,7 +1423,7 @@ async function deleteLocalFile(relPath) {
 }
 async function runSync(mode) {
     if (isSyncing) {
-        toastr.warning('正在同步，等这次完成再点。', 'WebDAV 同步');
+        toastr.warning('正在同步，等这次完成再点。', '云端同步');
         return;
     }
     const settings = getSettings();
@@ -1634,15 +1634,15 @@ async function runSync(mode) {
         setStatus(summary);
         saveSettingsDebounced();
         if (counts.failed) {
-            toastr.warning(summary, 'WebDAV 同步');
+            toastr.warning(summary, '云端同步');
         } else {
-            toastr.success(summary, 'WebDAV 同步');
+            toastr.success(summary, '云端同步');
         }
     } catch (err) {
         console.error('[webdav-sync] 同步失败', err);
         const msg = `同步失败：${err?.message || err}`;
         setStatus(msg);
-        toastr.error(msg, 'WebDAV 同步');
+        toastr.error(msg, '云端同步');
     } finally {
         hideSyncProgressToast();
         isSyncing = false;
@@ -1671,7 +1671,7 @@ function zipSelection() {
 
 async function runZipBackup() {
     if (isZipping) {
-        toastr.warning('正在整包备份，等这次完成再点。', 'WebDAV 同步');
+        toastr.warning('正在整包备份，等这次完成再点。', '云端同步');
         return;
     }
     isZipping = true;
@@ -1706,17 +1706,17 @@ async function runZipBackup() {
             downloadBlob(zipBlob, fileName);
             const msg = `整包备份上传到网盘失败（${putErr?.message || putErr}），已改为下载到本地：${fileName}（${sizeMB} MB）。恢复时在酒馆设置里用备份恢复功能选这个 zip 导入。`;
             setStatus(msg);
-            toastr.warning(msg, 'WebDAV 同步');
+            toastr.warning(msg, '云端同步');
             return;
         }
         const msg = `整包备份完成：${remotePath}（${sizeMB} MB）。恢复时在酒馆设置里用备份恢复功能选这个 zip 导入。`;
         setStatus(msg);
-        toastr.success(msg, 'WebDAV 同步');
+        toastr.success(msg, '云端同步');
     } catch (err) {
         console.error('[webdav-sync] 整包备份失败', err);
         const msg = `整包备份失败：${err?.message || err}`;
         setStatus(msg);
-        toastr.error(msg, 'WebDAV 同步');
+        toastr.error(msg, '云端同步');
     } finally {
         hideSyncProgressToast();
         isZipping = false;
@@ -1740,7 +1740,7 @@ function addMenuButton() {
         const icon = document.createElement('div');
         icon.classList.add('fa-solid', 'fa-cloud-arrow-up', 'extensionsMenuExtensionButton');
         const text = document.createElement('span');
-        text.textContent = 'WebDAV 同步';
+        text.textContent = '云端同步';
         button.appendChild(icon);
         button.appendChild(text);
         button.title = '按设置里选的渠道和模式同步';
@@ -1889,11 +1889,11 @@ function bindSettings() {
         try {
             const msg = await testConnection();
             setStatus(msg);
-            toastr.success(msg, 'WebDAV 同步');
+            toastr.success(msg, '云端同步');
         } catch (err) {
             const msg = `连接失败：${err?.message || err}`;
             setStatus(msg);
-            toastr.error(msg, 'WebDAV 同步');
+            toastr.error(msg, '云端同步');
         } finally {
             btn.prop('disabled', false);
         }
