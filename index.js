@@ -724,13 +724,13 @@ function downloadBlob(blob, filename) {
     setTimeout(() => URL.revokeObjectURL(url), 60 * 1000);
 }
 
-/** 同步 settings.json 时，去掉本扩展自己的密码与 GitHub 令牌再上传；恢复时用本地的补回去。 */
+/** 同步 settings.json 时，去掉本扩展自己的 WebDAV 密码再上传（GitHub 令牌会跟着备份）；恢复时密码用本地的补回去。 */
 function stripSyncSecrets(settingsText) {
     try {
         const obj = JSON.parse(settingsText);
         if (obj?.extension_settings?.[MODULE_NAME]) {
             obj.extension_settings[MODULE_NAME].password = '';
-            obj.extension_settings[MODULE_NAME].githubToken = '';
+            
         }
         return JSON.stringify(obj);
     } catch {
@@ -746,7 +746,7 @@ function restoreSyncSecrets(settingsText) {
             obj.extension_settings[MODULE_NAME].password = local.password || '';
             obj.extension_settings[MODULE_NAME].username = local.username || obj.extension_settings[MODULE_NAME].username || '';
             obj.extension_settings[MODULE_NAME].serverUrl = local.serverUrl || obj.extension_settings[MODULE_NAME].serverUrl || '';
-            obj.extension_settings[MODULE_NAME].githubToken = local.githubToken || '';
+            obj.extension_settings[MODULE_NAME].githubToken = local.githubToken || obj.extension_settings[MODULE_NAME].githubToken || '';
             obj.extension_settings[MODULE_NAME].githubRepo = local.githubRepo || obj.extension_settings[MODULE_NAME].githubRepo || '';
             obj.extension_settings[MODULE_NAME].githubBranch = local.githubBranch || obj.extension_settings[MODULE_NAME].githubBranch || '';
             obj.extension_settings[MODULE_NAME].githubDir = local.githubDir || obj.extension_settings[MODULE_NAME].githubDir || '';
