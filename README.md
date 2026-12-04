@@ -1,14 +1,14 @@
-# WebDAV 同步（酒馆独立扩展）
+# 云端同步（酒馆独立扩展）
 
 位置：`public/scripts/extensions/third-party/webdav-sync/`（luker 内置扩展机制，刷新页面即加载）。
 
 ## 用法
 
-1. 刷新酒馆页面 → 扩展设置里找到「WebDAV 同步」→ 先选备份渠道：
+1. 刷新酒馆页面 → 扩展设置里找到「云端同步」→ 先选备份渠道：
    WebDAV 就填地址、用户名、密码（网盘目录留空时默认同步到网盘根目录下的
    `SillyTavern-WebDAV-Sync`）；GitHub 就填仓库（owner/repo）、分支、PAT，
    仓库内目录留空默认 `SillyTavern-Backup`。
-2. 选同步模式，点「立即同步」（魔法棒菜单里也有「WebDAV 同步」按钮，按设置里选的渠道和模式跑）。
+2. 选同步模式，点「立即同步」（魔法棒菜单里也有「云端同步」按钮，按设置里选的渠道和模式跑）。
 
 ## 三种模式
 
