@@ -12,7 +12,7 @@
                 <option value="github">GitHub 仓库</option>
             </select>
             <div id="webdav_github_settings">
-                <p class="notes">GitHub 渠道：逐文件同步到指定仓库的指定目录，每次同步打一个 commit。仓库里只放备份文件，不动仓库其他内容。令牌只保存在酒馆设置里，同步 settings.json 时会被去掉再上传（恢复时用本地的补回去）。</p>
+                <p class="notes">GitHub 渠道：逐文件同步到指定仓库的指定目录，每次同步打一个 commit。仓库里只放备份文件，不动仓库其他内容。令牌会跟着 settings.json 一起备份（恢复时本地有就用本地的、没有就用备份里的）。</p>
                 <label for="webdav_github_repo">仓库</label>
                 <input id="webdav_github_repo" class="text_pole" type="text" placeholder="例如 w1282155089/sillytavern-backup" />
                 <label for="webdav_github_branch">分支</label>
