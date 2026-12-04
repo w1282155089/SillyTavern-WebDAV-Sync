@@ -730,7 +730,7 @@ function stripSyncSecrets(settingsText) {
         const obj = JSON.parse(settingsText);
         if (obj?.extension_settings?.[MODULE_NAME]) {
             obj.extension_settings[MODULE_NAME].password = '';
-                    }
+        }
         return JSON.stringify(obj);
     } catch {
         return settingsText;
