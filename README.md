@@ -83,8 +83,8 @@ SillyTavern-WebDAV-Sync/
 
 - **认证**：个人访问令牌（PAT）。GitHub → Settings → Developer settings →
   Personal access tokens，建 classic 令牌勾 `repo` 权限，或 fine-grained 令牌
-  给该仓库 Contents 读写权限。令牌只保存在酒馆设置里，同步 settings.json 时
-  会被去掉再上传（恢复时用本地的补回去），不要发给任何人。
+  给该仓库 Contents 读写权限。令牌会跟着 settings.json 一起备份（恢复时本地有就用本地的、没有就用备份里的），不要发给任何人。
+  
 - **实现**：走 Git Data API，不用 Contents API 逐个文件提交。一次同步只打一个
   commit：先 GET 递归 tree 拿到仓库现状（只传变了的文件），变了的文件逐个
   POST `/git/blobs`，再 POST `/git/trees`（以旧 tree 为底）、POST `/git/commits`、
@@ -93,7 +93,8 @@ SillyTavern-WebDAV-Sync/
 - **限制**：GitHub 单个仓库建议 1GB 以内。备份里背景图、角色图是大文件，
   仓库会慢慢变大；太大时可以在 GitHub 网页上删旧 commit 或换新仓库。
   API 限流 5000 次/小时（已登录），一次全量同步约几百次调用，够用。
-- **整包备份目前只走 WebDAV**：GitHub 渠道只做逐文件同步。
+- **整包备份目前只走 WebDAV**：GitHub 渠道只做逐文件同步
+- 。
 
 ## 实现
 
@@ -108,9 +109,10 @@ SillyTavern-WebDAV-Sync/
 
 ## 注意
 
-- 账号密码（WebDAV）与 PAT（GitHub）只保存在酒馆 `extension_settings` 里，
+- 账号密码（WebDAV）与 PAT（GitHub）保存在酒馆 `extension_settings` 里，
   只发给你的 WebDAV 服务器 / GitHub API。
-  同步 settings.json 时，本扩展自己的密码与令牌字段会先去掉再上传，恢复时用本地的补回去。
+  同步 settings.json 时，WebDAV 密码字段会先去掉再上传（恢复时用本地的补回去）；
+PAT 会跟着一起备份（恢复时本地有就用本地的、没有就用备份里的）。
   但 settings.json 里还可能有其他扩展保存的令牌（比如生图扩展的 Gitee 令牌），
   介意的话可以把「设置」这一项取消勾选。
 - 用户头像恢复时服务端会用 Jimp 重新裁剪/缩放，不是原字节写回，画质可能有细微变化。
