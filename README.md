@@ -83,8 +83,7 @@ SillyTavern-WebDAV-Sync/
 
 - **认证**：个人访问令牌（PAT）。GitHub → Settings → Developer settings →
   Personal access tokens，建 classic 令牌勾 `repo` 权限，或 fine-grained 令牌
-  给该仓库 Contents 读写权限。令牌会跟着 settings.json 一起备份（恢复时本地有就用本地的、没有就用备份里的），不要发给任何人。
-  
+  给该仓库 Contents 读写权限。令牌会跟着 settings.json 一起备份（恢复时本地有就用本地的、没有就用备份里的），不要发给任何人。  
 - **实现**：走 Git Data API，不用 Contents API 逐个文件提交。一次同步只打一个
   commit：先 GET 递归 tree 拿到仓库现状（只传变了的文件），变了的文件逐个
   POST `/git/blobs`，再 POST `/git/trees`（以旧 tree 为底）、POST `/git/commits`、
