@@ -730,8 +730,7 @@ function stripSyncSecrets(settingsText) {
         const obj = JSON.parse(settingsText);
         if (obj?.extension_settings?.[MODULE_NAME]) {
             obj.extension_settings[MODULE_NAME].password = '';
-            
-        }
+                    }
         return JSON.stringify(obj);
     } catch {
         return settingsText;
@@ -1282,7 +1281,7 @@ function showSyncProgressToast(text) {
     hideSyncProgressToast();
     const el = document.createElement('div');
     el.id = 'webdav-sync-progress-overlay';
-    el.style.cssText = 'position:fixed;left:12px;right:12px;top:12px;z-index:99999;background:rgba(20,20,20,0.92);color:#fff;border:1px solid #555;border-radius:8px;padding:10px 12px;font-size:14px;box-shadow:0 2px 12px rgba(0,0,0,0.5);';
+    el.style.cssText = 'position:fixed;left:12px;right:12px;top:calc(var(--topBarBlockSize, 36px) + 8px);z-index:99999;background:rgba(20,20,20,0.92);color:#fff;border:1px solid #555;border-radius:8px;padding:10px 12px;font-size:14px;box-shadow:0 2px 12px rgba(0,0,0,0.5);';
     const barWrap = document.createElement('div');
     barWrap.className = 'webdav-sync-progress indeterminate';
     barWrap.style.cssText = 'height:8px;background:rgba(255,255,255,0.2);border-radius:4px;overflow:hidden;';
