@@ -14,7 +14,7 @@
             <div id="webdav_github_settings">
                 <p class="notes">GitHub 渠道：逐文件同步到指定仓库的指定目录，每次同步打一个 commit。仓库里只放备份文件，不动仓库其他内容。令牌会跟着 settings.json 一起备份（恢复时本地有就用本地的、没有就用备份里的）。</p>
                 <label for="webdav_github_repo">仓库</label>
-                <input id="webdav_github_repo" class="text_pole" type="text" placeholder="例如 w1282155089/sillytavern-backup" />
+                <input id="webdav_github_repo" class="text_pole" type="text" placeholder="例如 owner/repo" />
                 <label for="webdav_github_branch">分支</label>
                 <input id="webdav_github_branch" class="text_pole" type="text" placeholder="默认 main" />
                 <label for="webdav_github_token">个人访问令牌（PAT）</label>
@@ -40,7 +40,10 @@
                 <option value="push">本地上传覆盖云端（备份）</option>
                 <option value="pull">云端覆盖本地（恢复）</option>
                 <option value="merge">拉取云端合并到本地（只补没有的）</option>
-            </select>
+            </select
+                <label for="webdav_remote_account">远端账号</label> 
+            <input id="webdav_remote_account" class="text_pole" type="text" placeholder="留空则用当前账号" />
+            <p class="notes">远端目录是 data/&lt;账号&gt;/…，默认用当前登录的账号。在另一个酒馆（比如 TT 酒馆）上想拉这个账号的备份时，在这里填那个账号名。填了之后上传也会传到那个账号的目录下；从云端拉设置时，这个值以本机的为准，不会被云端的覆盖。</p>
             <p class="notes">三个模式的区别：上传模式只往网盘传，不动本地；覆盖模式从网盘下载，同名文件直接覆盖本地；合并模式也从网盘下载，但本地已有的文件不动，只把网盘上有、本地没有的补回来。下面两个合并勾选后面还有一个同步删除勾选：本地删了文件，同步时云端也删；云端删了文件，同步时本地也删，只针对曾经同步过的文件；合并模式下不删。下面两个勾选可以把上传/下载单独改成合并：勾上后只传/只下对方没有的文件，已有的不覆盖。</p>
             <label class="checkbox_label" for="webdav_push_merge">
                 <input id="webdav_push_merge" type="checkbox" />
