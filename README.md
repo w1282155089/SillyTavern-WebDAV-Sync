@@ -31,12 +31,12 @@
 聊天记录（含群聊）、角色卡、预设（OpenAI / instruct / context / sysprompt 等）、
 设置（settings.json）、世界书、背景图、用户头像、群组。
 
-网盘上的目录结构按酒馆服务端目录树镜像（`data/<账号>/…`，账号是当前登录的账号）：
+网盘上的目录结构按酒馆服务端目录树镜像（`data/<账号>/…`，默认是当前登录的账号；设置里填了「远端账号」就用填的）：
 
 ```
 SillyTavern-WebDAV-Sync/
   data/
-    w1282155089/
+    <账号>/
       characters/<头像>.png
       chats/<角色>/<文件>.jsonl
       group chats/<群聊id>.jsonl
