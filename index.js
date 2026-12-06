@@ -57,9 +57,10 @@ const PRESET_DIRS = {
     reasoning: 'reasoning',
 };
 
-/** 远程路径前缀：data/<当前账号>，与服务端磁盘上的 data/w1282155089/ 一致。 */
+/** 远程路径前缀：data/<账号>，默认用当前登录账号；设置里填了「远端账号」就用填的。 */
 function userDataPrefix() {
-    return `data/${getCurrentUserHandle()}`;
+    const account = (getSettings().remoteAccount || '').trim() || getCurrentUserHandle();
+    return `data/${account}`;
 }
 const CONCURRENCY = 4; // 同时传几个文件
 const SYNC_MODES = {
@@ -82,6 +83,7 @@ const defaultSettings = {
     githubBranch: 'main',
     githubToken: '', // 个人访问令牌（PAT），只存本地设置里
     githubDir: '', // 留空 = DEFAULT_GITHUB_DIR
+    remoteAccount: '', // 远端账号：留空 = 当前登录账号；填了就用填的账号拼远端目录 data/<账号>/…
     githubManifest: {}, // GitHub 渠道的上次同步记录，与 WebDAV 的 manifest 分开记
     scope: {
         chats: true,
@@ -439,7 +441,7 @@ function getGithubConfig() {
     const settings = getSettings();
     const repo = String(settings.githubRepo || '').trim().replace(/^\/+|\/+$/g, '');
     if (!repo || !/^[^/\s]+\/[^/\s]+$/.test(repo)) {
-        throw new Error('先在扩展设置里填 GitHub 仓库，格式是 owner/repo，例如 w1282155089/sillytavern-backup。');
+        throw new Error('先在扩展设置里填 GitHub 仓库，格式是 owner/repo。');
     }
     if (!settings.githubToken) {
         throw new Error('先在扩展设置里填 GitHub 个人访问令牌（PAT）。');
@@ -703,7 +705,7 @@ async function runPool(tasks, limit) {
 // ---- 本地清单 ----
 // 每一项：{remotePath, kind, fingerprint, getData(), applyData(blob)}
 // kind 决定下载恢复时走哪个写回接口；fingerprint 用于判断本地变没变。
-// 远程路径按服务端目录树镜像（data/<账号>/…，与磁盘上的 data/w1282155089/ 一致）：
+// 远程路径按服务端目录树镜像（data/<账号>/…）：
 //   data/<账号>/characters/<头像>.png、chats/<角色>/<文件>.jsonl、group chats/<群聊id>.jsonl、
 //   groups/<id>.json、settings.json、OpenAI Settings/<名>.json（预设按磁盘文件夹名）、
 //   worlds/<名>.json、backgrounds/<文件>、User Avatars/<文件>、backups/<账号>-<时间戳>.zip
@@ -724,7 +726,7 @@ function downloadBlob(blob, filename) {
     setTimeout(() => URL.revokeObjectURL(url), 60 * 1000);
 }
 
-/** 同步 settings.json 时，去掉本扩展自己的 WebDAV 密码再上传（GitHub 令牌会跟着备份）；恢复时密码用本地的补回去。 */
+/** 同步 settings.json 时，去掉本扩展自己的 WebDAV 密码再上传（GitHub 令牌会跟着备份）；恢复时密码、远端账号等本机设置用本地的补回去。 */
 function stripSyncSecrets(settingsText) {
     try {
         const obj = JSON.parse(settingsText);
@@ -749,6 +751,7 @@ function restoreSyncSecrets(settingsText) {
             obj.extension_settings[MODULE_NAME].githubRepo = local.githubRepo || obj.extension_settings[MODULE_NAME].githubRepo || '';
             obj.extension_settings[MODULE_NAME].githubBranch = local.githubBranch || obj.extension_settings[MODULE_NAME].githubBranch || '';
             obj.extension_settings[MODULE_NAME].githubDir = local.githubDir || obj.extension_settings[MODULE_NAME].githubDir || '';
+            obj.extension_settings[MODULE_NAME].remoteAccount = local.remoteAccount || '';
         }
         return JSON.stringify(obj);
     } catch {
@@ -1780,6 +1783,7 @@ function bindSettings() {
     $('#webdav_github_dir').val(settings.githubDir);
     updateChannelVisibility();
     $('#webdav_mode').val(settings.mode);
+    $('#webdav_remote_account').val(settings.remoteAccount || '');
     $('#webdav_push_merge').prop('checked', !!settings.pushMerge);
     $('#webdav_pull_merge').prop('checked', !!settings.pullMerge);
     $('#webdav_sync_deletes').prop('checked', !!settings.syncDeletes);
@@ -1833,6 +1837,10 @@ function bindSettings() {
     });
     $('#webdav_github_dir').on('input', function () {
         settings.githubDir = String($(this).val() || '').trim();
+        saveSettingsDebounced();
+    });
+    $('#webdav_remote_account').on('input', function () {
+        settings.remoteAccount = String($(this).val() || '').trim();
         saveSettingsDebounced();
     });
     $('#webdav_mode').on('change', function () {
