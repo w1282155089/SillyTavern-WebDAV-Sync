@@ -915,6 +915,7 @@ async function buildSettingsItem() {
 async function buildPresetItems() {
     const items = [];
     const handle = getCurrentUserHandle();
+    let unsupportedList = false;
     for (const apiId of PRESET_API_IDS) {
         let list;
         try {
@@ -922,6 +923,12 @@ async function buildPresetItems() {
         } catch (err) {
             // 列表读失败不能静默吞掉，否则预设恒为 0 还查不到原因（v1.0.0–v1.0.3 踩过：
             // 资源接口缺 ?account= 直接回 403）
+            // 有的客户端（TT 酒馆）根本没提供 /api/presets/list：9 个 apiId 会全报
+            // 同一个 404，合并成一条说明，别刷屏
+            if (String(err?.message || err).includes('Unsupported endpoint')) {
+                unsupportedList = true;
+                continue;
+            }
             inventoryWarnings.push(`预设（${apiId}）：列表读取失败：${err?.message || err}`);
             continue;
         }
@@ -940,12 +947,26 @@ async function buildPresetItems() {
             });
         }
     }
+    if (unsupportedList && !items.length) {
+        inventoryWarnings.push('预设：当前酒馆不支持预设列表接口（/api/presets/list），无法列出本地预设；拉取仍会从云端下载，上传预设不可用');
+    }
     return items;
 }
 
 async function buildLorebookItems() {
     const handle = getCurrentUserHandle();
-    const list = unwrapResource(await lukerJson('GET', `/api/worldinfo/list?account=${encodeURIComponent(handle)}`));
+    let list;
+    try {
+        list = unwrapResource(await lukerJson('GET', `/api/worldinfo/list?account=${encodeURIComponent(handle)}`));
+    } catch (err) {
+        // 有的客户端（TT 酒馆 2.5.0 之前）没提供 /api/worldinfo/list：记一条说明就够了，
+        // 别让整个清单构建抛错；拉取仍会从云端下载，上传世界书不可用
+        if (String(err?.message || err).includes('Unsupported endpoint')) {
+            inventoryWarnings.push('世界书：当前酒馆不支持世界书列表接口（/api/worldinfo/list），无法列出本地世界书；拉取仍会从云端下载，上传世界书不可用（TT 2.5.0 及以上已提供该接口）');
+            return [];
+        }
+        throw err;
+    }
     const names = Array.isArray(list?.names) ? list.names : [];
     if (!names.length) {
         return [];
@@ -1448,11 +1469,17 @@ async function runSync(mode) {
         }
         setStatus(`正在同步（${modeName}）…`);
         const { items, failedCount, failedDetails } = await buildLocalInventory();
-        if (failedCount) {
-            counts.failed += failedCount;
-        }
-        if (failedDetails.length) {
-            errors.push(...failedDetails);
+        if (mode === 'push') {
+            // 上传模式：清单不完整就传不全，算失败
+            if (failedCount) {
+                counts.failed += failedCount;
+            }
+            if (failedDetails.length) {
+                errors.push(...failedDetails);
+            }
+        } else if (failedDetails.length) {
+            // 拉取/合并模式：清单只影响跳过判断，云端文件照样下载；记为注意，不算失败
+            warnings.push(...failedDetails);
         }
         const localByPath = new Map(items.map((i) => [i.remotePath, i]));
         let remoteFiles;
@@ -1630,8 +1657,9 @@ async function runSync(mode) {
         if (counts.conflicts) parts.push(`冲突 ${counts.conflicts} 个（按模式本地赢，已覆盖）`);
         if (counts.remoteUpdated) parts.push(`云端有更新 ${counts.remoteUpdated} 个（上传模式未下载）`);
         if (counts.failed) parts.push(`失败 ${counts.failed} 个`);
-        if (errors.length) parts.push('失败详情：' + errors.slice(0, 5).join('；'));
+        if (errors.length) parts.push('失败详情：' + errors.slice(0, 10).join('；'));
         if (warnings.length) parts.push('注意：' + warnings.slice(0, 5).join('；'));
+        if (errors.length) console.error('[webdav-sync] 同步失败详情', errors);
         const summary = `上次同步：${new Date(settings.lastSyncAt).toLocaleString()}（${modeName}）\n${parts.join('，')}。`;
         setStatus(summary);
         saveSettingsDebounced();
