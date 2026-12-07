@@ -63,7 +63,7 @@ TT 酒馆（TauriTavern）注意：它没有提供 `/api/presets/list`（到最�
 2.5.0 之前也没有 `/api/worldinfo/list`。拉取不受影响（文件直接从云端下载写回），
 但从 TT 上传预设/世界书不可用（列不出本地有哪些）；世界书可以把 TT 升到 2.5.0
 及以上解决，预设目前只能等 TT 补接口。整包恢复接口 `/api/users/restore-backup`
-在 TT 上也没有，整包备份只能备不能恢复。
+在 TT 上也没有，整包备份只能备不能恢复。角色导入时 `preserved_name` 必须带 `.png` 后缀（TT 校验要求，不带会报 invalid preserved_name；酒馆收到后会自己去掉后缀）。
 
 迁移注意（v1.2.0 起）：v1.1.0 以前的备份在老路径（`characters/`、`chats/`……）下，
 新版第一次同步会把全部文件按新路径重新传一遍，老路径的文件留在网盘上不动
