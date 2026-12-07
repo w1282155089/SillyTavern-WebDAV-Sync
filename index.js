@@ -789,7 +789,9 @@ async function buildCharacterItems() {
                 const form = new FormData();
                 form.append('avatar', blob, avatar);
                 form.append('file_type', 'png');
-                form.append('preserved_name', stripPngExt(avatar));
+                // preserved_name 必须带 .png 后缀：TT 校验要求以 .png 结尾（不带会 400 invalid preserved_name）；
+                // 酒馆那边用 path.parse 取 stem，带后缀也不影响
+                form.append('preserved_name', avatar);
                 await lukerForm('/api/characters/import', form);
             },
         };
@@ -1219,7 +1221,8 @@ async function applyRemoteFile(relPath, blob) {
         const form = new FormData();
         form.append('avatar', blob, parsed.avatar);
         form.append('file_type', 'png');
-        form.append('preserved_name', stripPngExt(parsed.avatar));
+        // preserved_name 必须带 .png 后缀（TT 校验要求，见上）
+        form.append('preserved_name', parsed.avatar);
         await lukerForm('/api/characters/import', form);
         return;
     }
